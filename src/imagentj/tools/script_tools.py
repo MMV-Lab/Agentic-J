@@ -16,7 +16,7 @@ import logging
 import threading
 import time
 from scyjava import jimport
-from imagentj import run_control, stop_signal
+from imagentj import dialog_replay, run_control, stop_signal
 from .utils import add_line_numbers, strip_line_numbers
 
 log = logging.getLogger(__name__)
@@ -521,7 +521,8 @@ class _WindowMonitor:
 
                 if key in self._seen:
                     continue
-                if title in _IGNORE_TITLES:
+                if title in _IGNORE_TITLES or dialog_replay.is_claimed(window):
+                    # a claimed dialog is being answered from a recorded run
                     self._seen[key] = window
                     continue
 
@@ -1017,7 +1018,8 @@ def _unexpected_dialog_report(
 
 
 def run_groovy_script(script: str, ij, purpose: str = "", live_sink=None,
-                      unattended: Optional[bool] = None) -> str:
+                      unattended: Optional[bool] = None, record_dir: Optional[str] = None,
+                      replay_dir: Optional[str] = None, replay_subs: Optional[dict] = None) -> str:
     """
     Execute a Groovy script in ImageJ/Fiji, capturing all output channels
     and classifying windows into errors vs. results vs. info.
@@ -1028,9 +1030,41 @@ def run_groovy_script(script: str, ij, purpose: str = "", live_sink=None,
     `unattended` is threaded from execute_script, which is the only caller that
     knows the project and can therefore read its `operating_mode`. None means
     "decide from the environment alone" — see _is_unattended_mode.
+
+    `record_dir` saves what the user supplies during the run (dialog answers, the
+    open images the script reads) for a pipeline to replay; `replay_dir` plays such
+    a record back. See dialog_replay.
     """
-    return _fix_line_numbers(
+    if replay_dir:
+        try:
+            playback = dialog_replay.Playback(replay_dir, replay_subs).start()
+        except Exception as exc:
+            return ("SUMMARY: ERROR — could not restore the recorded run\nSTATUS: ERROR\n"
+                    f"LANGUAGE: Groovy\nERRORS:\n{exc}")
+        report = _fix_line_numbers(
+            _run_groovy_script(script, ij, purpose, live_sink, unattended))
+        note = playback.finish()
+        if note.startswith("REPLAY PROBLEM") and "STATUS: SUCCESS" in report:
+            report = report.replace("STATUS: SUCCESS", "STATUS: ERROR", 1)
+        return f"{report}\n{note}" if note else report
+
+    recording = None
+    if record_dir:
+        try:   # a record is a by-product: it must never stop the user's run
+            recording = dialog_replay.Recording(record_dir, script).start()
+        except Exception:
+            log.exception("could not start recording the run for %s", purpose)
+    report = _fix_line_numbers(
         _run_groovy_script(script, ij, purpose, live_sink, unattended))
+    if recording is not None:
+        status = re.search(r"^STATUS: (\w+)", report, re.M)
+        try:
+            recording.finish(bool(status) and status.group(1) in ("SUCCESS", "WARNING"))
+        except Exception:
+            log.exception("could not save the recorded run for %s", purpose)
+        if recording.note:
+            log.info("replay record for %s: %s", purpose, recording.note)
+    return report
 
 
 _LOGGING_NOISE_RE = re.compile(
@@ -1460,7 +1494,8 @@ def _extract_worker_report(stdout: str) -> Optional[str]:
 
 
 def _run_groovy_subprocess(code: str, purpose: str = "",
-                           unattended: Optional[bool] = None) -> str:
+                           unattended: Optional[bool] = None,
+                           record_dir: Optional[str] = None) -> str:
     """
     Run a batch Groovy script in its own Fiji process.
 
@@ -1476,10 +1511,13 @@ def _run_groovy_subprocess(code: str, purpose: str = "",
     with open(script_path, "w", encoding="utf-8") as script_file:
         script_file.write(code)
 
+    env = _batch_env(unattended)
+    if record_dir:
+        env["IMAGENTJ_RECORD_DIR"] = record_dir
     try:
         run = run_control.SupervisedProcess(
             [sys.executable, "-m", "imagentj.groovy_worker", script_path, purpose],
-            language="groovy", code=code, purpose=purpose, env=_batch_env(unattended),
+            language="groovy", code=code, purpose=purpose, env=env,
         )
     except Exception as exc:
         return f"SUMMARY: ERROR — could not start batch Fiji: {exc}\nSTATUS: ERROR\nLANGUAGE: Groovy"
@@ -1522,7 +1560,7 @@ def _run_groovy_subprocess(code: str, purpose: str = "",
 
 
 def run_script_safe(language: str, code: str, max_retries: int = 3, purpose: str = "",
-                    unattended: Optional[bool] = None) -> str:
+                    unattended: Optional[bool] = None, record_dir: Optional[str] = None) -> str:
     """
     Unified safe execution tool for the supervisor.
 
@@ -1560,12 +1598,13 @@ def run_script_safe(language: str, code: str, max_retries: int = 3, purpose: str
     log.info("Groovy execution routed %s: %s",
              "to a batch subprocess" if use_subprocess else "in-process", why)
     if use_subprocess:
-        return _run_groovy_subprocess(code, purpose, unattended)
+        return _run_groovy_subprocess(code, purpose, unattended, record_dir)
 
     ij = get_ij()
 
     try:
-        last_output = run_groovy_script(code, ij, purpose, unattended=unattended)
+        last_output = run_groovy_script(code, ij, purpose, unattended=unattended,
+                                        record_dir=record_dir)
     except Exception as e:
         last_output = f"Exception during execution: {e}"
 
@@ -2196,6 +2235,12 @@ def execute_script(directory: str, filename: str) -> str:
     with open(full_path, 'r', encoding='utf-8') as f:
         code_content = f.read()
 
+    if filename.endswith('.groovy'):
+        from imagentj.pipeline_status import busy_message
+        waiting = busy_message("This Fiji script")
+        if waiting:
+            return waiting
+
     # Resolved once, from the project this script belongs to, and reused for both
     # defences: the source scan below and _WindowMonitor's fatal-modal detection.
     # execute_script is the only place that knows `directory`, hence the plumbing.
@@ -2214,6 +2259,12 @@ def execute_script(directory: str, filename: str) -> str:
     # The registered description is what the script is *supposed* to do — the
     # watchdog needs it to tell "slow but on track" from "doing the wrong thing".
     purpose = _existing_description(directory, filename) or filename
+
+    # What the user supplies during a project's Groovy run (dialog answers, the open
+    # images it reads) is saved, so export_pipeline can replay the step unattended.
+    project_root = dialog_replay.project_root_for(directory)
+    record_dir = (dialog_replay.record_dir_for(project_root, full_path)
+                  if project_root and filename.endswith('.groovy') else None)
 
     # A script that declares `imagentj-detach: <reason>` is started and left to run: the
     # supervisor gets a receipt now and the output arrives as a new turn later, so the
@@ -2252,7 +2303,8 @@ def execute_script(directory: str, filename: str) -> str:
                 directory, filename)
         elif filename.endswith('.groovy') and _should_run_in_subprocess(code_content)[0]:
             work = lambda: _post_execution(                       # noqa: E731
-                _run_groovy_subprocess(code_content, purpose), directory, filename)
+                _run_groovy_subprocess(code_content, purpose, record_dir=record_dir),
+                directory, filename)
         elif header_reason:
             # A header that cannot be honoured must say so in the RESULT, not just the
             # log: a silently ignored header is how a template ends up claiming to
@@ -2273,7 +2325,7 @@ def execute_script(directory: str, filename: str) -> str:
     elif filename.endswith('.groovy'):
         # Calls your existing run_script_safe function
         output = run_script_safe(language="groovy", code=code_content, purpose=purpose,
-                                 unattended=unattended)
+                                 unattended=unattended, record_dir=record_dir)
     else:
         return f"Error: File extension of {filename} is not supported for execution."
 

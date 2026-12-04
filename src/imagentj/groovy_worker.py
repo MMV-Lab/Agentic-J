@@ -54,10 +54,20 @@ def main() -> None:
 
     ij = get_ij()
 
+    # A run the agent started records what the user supplies; a pipeline step plays
+    # such a record back (dialog_replay). The pipeline passes the path rewrites it
+    # applied to the script, so a typed path follows the run's output folder too.
+    import json
+    record_dir = os.environ.get("IMAGENTJ_RECORD_DIR") or None
+    replay_dir = os.environ.get("IMAGENTJ_REPLAY_DIR") or None
+    replay_subs = json.loads(os.environ.get("IMAGENTJ_REPLAY_SUBS") or "{}")
+
     # live_sink echoes the script's output to real stdout as it is produced. The
     # parent's watchdog decides "stuck vs. working" from output silence, so
     # without this a healthy multi-hour batch would look dead and be killed.
-    report = run_groovy_script(code, ij, purpose, live_sink=sys.stdout)
+    report = run_groovy_script(code, ij, purpose, live_sink=sys.stdout,
+                               record_dir=record_dir, replay_dir=replay_dir,
+                               replay_subs=replay_subs)
 
     sys.stdout.write(f"\n{REPORT_BEGIN}\n{report}\n{REPORT_END}\n")
     sys.stdout.flush()

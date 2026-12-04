@@ -2,11 +2,14 @@
 
 Writes <project>/pipeline.json + run_pipeline.sh, then proves the pipeline works
 without the agent by replaying it into a scratch folder (see pipeline_runner.py).
+
+A Groovy step the user answered dialogs in, or that worked on an image the user had
+open, is exported with the record execute_script saved of that run (dialog_replay):
+the pipeline answers the dialogs and reopens the images itself.
 """
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -15,15 +18,15 @@ from typing import Optional
 
 from langchain_core.tools import tool
 
-from imagentj import detached
+from imagentj import detached, dialog_replay
 from imagentj.pipeline_runner import MANIFEST, PROGRESS, SRC_DIR
 from .analyst_tools import (MAIN_ENV_IMPORTS, MAIN_ENV_STYLE, _DEFAULT_ENV,
                             _parse_env_header, _resolve_interpreter)
 from .script_tools import _batch_env, _check_unattended_dialog_usage
-from .state_ledger import _ledger_path, _load_ledger
+from .state_ledger import _ledger_path
 
 _REPLAY_DIR = "pipeline_replay"
-_MODES = ("auto", "frozen", "human")
+_MODES = ("auto", "frozen")
 
 
 def _interactive_reason(code: str, groovy: bool) -> Optional[str]:
@@ -33,23 +36,35 @@ def _interactive_reason(code: str, groovy: bool) -> Optional[str]:
     return detached.interactive_reason(code) or detached.never_detach(code)
 
 
-def _build_manifest(project_root: str, steps: list, input_root: Optional[str],
-                    summary: str = "") -> tuple[dict, str]:
+def _replay_record(root: str, full: str, code: str, label: str) -> tuple[Optional[str], list, str]:
+    """(record folder relative to the project, its plain description, problem) for a
+    Groovy step that needs a person: dialogs to answer, or an image the user had open."""
+    reason = _interactive_reason(code, True)
+    if not reason and not dialog_replay.reads_live_state(code):
+        return None, [], ""
+    needs = reason or "it works on an image that was open in Fiji"
+    unsupported = dialog_replay.unsupported_prompts(code)
+    if unsupported:
+        return None, [], (f"{label}: needs a person ({', '.join(unsupported)}), which a pipeline "
+                          f"cannot answer. Replace it with fixed values in the script, or set "
+                          f"mode='frozen' and list its outputs in `produces`.")
+    record_dir = dialog_replay.record_dir_for(root, full)
+    record = dialog_replay.load_record(record_dir)
+    if record is None:
+        return None, [], (f"{label}: needs a person ({needs}) and no answered run of it was "
+                          f"recorded. Run it once with execute_script — the user's dialog "
+                          f"answers and open images are saved — then export again. Or set "
+                          f"mode='frozen' and list its outputs in `produces`.")
+    if record["meta"].get("script_sha256") != dialog_replay.script_hash(code):
+        return None, [], (f"{label}: the script changed after its answered run was recorded. "
+                          f"Run the final version once with execute_script, then export again.")
+    return os.path.relpath(record_dir, root), dialog_replay.describe(record), ""
+
+
+def _build_manifest(project_root: str, steps: list, summary: str = "") -> tuple[dict, str]:
     """Validate the steps. Returns (manifest, error)."""
     root = os.path.abspath(project_root)
-    ledger = _load_ledger(root)
-    if input_root is None:
-        paths = [e.get("path") if isinstance(e, dict) else e for e in ledger.get("input_files", [])]
-        paths = [p for p in paths if p]
-        input_root = os.path.commonpath(paths) if paths else ""
-        if os.path.isfile(input_root):
-            input_root = os.path.dirname(input_root)
-
-    out_steps, problems, named = [], [], set()
-    # input files a script names one by one, instead of listing the input folder
-    # (a quoted literal, so file names with spaces or brackets are caught whole)
-    named_re = (re.compile(r"""['"](""" + re.escape(input_root.rstrip("/")) + r"""/[^'"\n]+\.\w{2,5})['"]""")
-                if input_root else None)
+    out_steps, problems = [], []
     for index, step in enumerate(steps, 1):
         script = str(step.get("script", ""))
         full = script if os.path.isabs(script) else os.path.join(root, script)
@@ -70,8 +85,6 @@ def _build_manifest(project_root: str, steps: list, input_root: Optional[str],
             continue
         with open(full, encoding="utf-8") as handle:
             code = handle.read()
-        if named_re:
-            named |= {os.path.relpath(m, input_root) for m in named_re.findall(code)}
         groovy = full.endswith(".groovy")
         interpreter, preamble = None, "import os\nimport sys"
         if not groovy:
@@ -83,12 +96,18 @@ def _build_manifest(project_root: str, steps: list, input_root: Optional[str],
                 preamble = "\n".join(MAIN_ENV_IMPORTS + [preamble] + MAIN_ENV_STYLE)
         cwd = step.get("cwd") or ""
         cwd = os.path.relpath(cwd, root) if os.path.isabs(cwd) else cwd
-        reason = _interactive_reason(code, groovy)
-        if reason and mode == "auto":
-            problems.append(
-                f"{label}: needs a person ({reason}). Set mode='human' if it must be redone "
-                f"for every new dataset, or mode='frozen' if its result is reused (e.g. it "
-                f"only produced a trained model), and list its outputs in `produces`.")
+        replay, replay_summary = None, []
+        if mode == "auto" and groovy:
+            replay, replay_summary, problem = _replay_record(root, full, code, label)
+            if problem:
+                problems.append(problem)
+        elif mode == "auto":
+            reason = _interactive_reason(code, groovy)
+            if reason:
+                problems.append(
+                    f"{label}: needs a person ({reason}). Set mode='frozen' if its result is "
+                    f"reused (e.g. it only produced a trained model or an annotation), and "
+                    f"list its outputs in `produces`.")
         if mode != "auto":
             if not produces:
                 problems.append(f"{label}: mode='{mode}' needs `produces` (the files/folders "
@@ -100,13 +119,13 @@ def _build_manifest(project_root: str, steps: list, input_root: Optional[str],
                           "does": str(step.get("does") or ""),
                           "script": os.path.relpath(full, root), "interpreter": interpreter,
                           "preamble": "" if groovy else preamble, "cwd": cwd,
-                          "mode": mode, "produces": produces})
+                          "mode": mode, "produces": produces, "replay": replay,
+                          "replay_summary": replay_summary})
 
     if not steps:
         problems.append("no steps given")
-    manifest = {"version": 1, "summary": summary, "project_root": root, "input_root": input_root,
+    manifest = {"version": 1, "summary": summary, "project_root": root,
                 "exported": time.strftime("%Y-%m-%dT%H:%M:%S"), "verified": False,
-                "named_inputs": sorted(named),
                 "steps": out_steps}
     return manifest, "\n".join(problems)
 
@@ -116,8 +135,8 @@ def _write(root: str, manifest: dict) -> None:
         json.dump(manifest, handle, indent=2)
     launcher = os.path.join(root, "run_pipeline.sh")
     with open(launcher, "w", encoding="utf-8") as handle:
-        handle.write('#!/bin/bash\n# Re-runs this analysis without the agent. Options: '
-                     '--input DIR --out DIR --unattended\n'
+        handle.write('#!/bin/bash\n# Re-runs this analysis on its original data without the '
+                     'agent. Options: --out DIR | --in-place\n'
                      f'PYTHONPATH="{SRC_DIR}:$PYTHONPATH" exec "{sys.executable}" '
                      '-m imagentj.pipeline_runner "$(dirname "$(readlink -f "$0")")" "$@"\n')
     os.chmod(launcher, 0o755)
@@ -128,15 +147,6 @@ def _all_files(folder: str) -> set:
             for d, _, files in os.walk(folder) for f in files}
 
 
-def _limits(manifest: dict) -> list:
-    if not manifest["named_inputs"]:
-        return []
-    return [f"NEW-DATA LIMIT — tell the user: the scripts name {len(manifest['named_inputs'])} "
-            f"input files one by one, so the pipeline only runs on a folder with exactly "
-            f"these file names. If the user wants to re-run on new or more images, have "
-            f"the script list the input folder instead, then export again."]
-
-
 def _replay(root: str, manifest: dict) -> str:
     """Run the pipeline into a scratch folder and compare with the project's own outputs."""
     replay = os.path.join(root, _REPLAY_DIR)
@@ -144,7 +154,7 @@ def _replay(root: str, manifest: dict) -> str:
     env = _batch_env()                               # batch-sized heap next to the app's JVM
     env["IMAGENTJ_BATCH_HEAP"] = env["IMAGENTJ_JVM_HEAP"]
     proc = subprocess.run(
-        [sys.executable, "-m", "imagentj.pipeline_runner", root, "--out", replay, "--unattended"],
+        [sys.executable, "-m", "imagentj.pipeline_runner", root, "--out", replay],
         env=env, capture_output=True, text=True, errors="replace")
     tail = "\n".join(l for l in proc.stdout.splitlines() if PROGRESS.match(l))
     if proc.returncode != 0:
@@ -180,7 +190,10 @@ def _replay(root: str, manifest: dict) -> str:
              f"Run it with: {os.path.join(root, 'run_pipeline.sh')}",
              "The scratch replay folder has been deleted again; the project's own results "
              "were not touched. Do not look for the replay files."]
-    lines += _limits(manifest)
+    replayed = [step["name"] for step in manifest["steps"] if step.get("replay")]
+    if replayed:
+        lines.append("Tell the user which steps replay their own recorded answers and open "
+                     "images (" + ", ".join(replayed) + "); they see the answers before a run.")
     if not_reproduced:
         lines.append(f"{len(not_reproduced)} existing project files were NOT regenerated. Fine "
                      f"for pilot/sweep leftovers; a FINAL deliverable in this list means a "
@@ -192,10 +205,18 @@ def _replay(root: str, manifest: dict) -> str:
 
 
 @tool
-def export_pipeline(project_root: str, steps: list[dict], input_root: Optional[str] = None,
-                    verify: bool = True, summary: str = "") -> str:
-    """Export the project's FINAL scripts as a pipeline the user can re-run with one click,
-    with no agent involved. Call once the analysis is finished and documented.
+def export_pipeline(project_root: str, steps: list[dict], verify: bool = True,
+                    summary: str = "") -> str:
+    """Export the project's FINAL scripts as a pipeline the user can re-run with one click
+    on the original data, with no agent involved. Call once the analysis is finished and
+    documented.
+
+    Include EVERY script the final results depend on, from the first processing step on —
+    also a segmentation the user steered through dialogs or ran on the image open in Fiji.
+    Such a Groovy step stays "auto": when you ran it with execute_script, the user's dialog
+    answers, what they did in Fiji during a pause, and the open images it read were
+    recorded, and the pipeline replays them. If export says no run was recorded, run the
+    final script once with execute_script and export again.
 
     Args:
         project_root: Absolute project folder.
@@ -206,17 +227,14 @@ def export_pipeline(project_root: str, steps: list[dict], input_root: Optional[s
               does:     one plain sentence on what the step does; the user reads it
                         before starting a run
               mode:     "auto" (default) — runs every time.
-                        "frozen" — never re-run; its result is reused on any data (model
-                          training/fine-tuning incl. the annotation that fed it, a sweep
-                          whose chosen values are already constants downstream).
-                        "human" — a person must redo it for every NEW dataset (per-image
-                          ROI drawing, manual correction, picking). Reused on the original data.
-              produces: for frozen/human — files/folders the step left that later steps read.
+                        "frozen" — never re-run; its saved result is reused (model
+                          training/fine-tuning incl. the annotation that fed it, napari
+                          annotation or manual correction, a sweep whose chosen values are
+                          already constants downstream).
+              produces: for frozen — files/folders the step left that later steps read.
               cwd:      only for a Python script that writes to RELATIVE paths — the
                         output_directory it was run with. Default: the project root.
             Approval gates are not steps; do not list them.
-        input_root: Folder holding the raw input data. Default: derived from the ledger's
-            input_files. It is what the user swaps to run the pipeline on new data.
         summary: One or two plain sentences on what the whole pipeline does and what
             result it gives; the user reads it before starting a run.
         verify: Keep True. Replays the pipeline into a scratch folder to prove it runs
@@ -224,16 +242,20 @@ def export_pipeline(project_root: str, steps: list[dict], input_root: Optional[s
             or "do not change my results" is NOT a reason to skip it. Pass False only when
             the user explicitly says not to test-run the pipeline.
     """
+    from imagentj.pipeline_status import busy_message
+    waiting = busy_message("Exporting the pipeline")
+    if waiting:
+        return waiting
     if not os.path.isfile(_ledger_path(project_root)):
         return (f"SUMMARY: ERROR — no state_ledger.json in {project_root}; pass the project's "
                 f"own root folder\nSTATUS: ERROR")
-    manifest, problems = _build_manifest(project_root, steps, input_root, summary)
+    manifest, problems = _build_manifest(project_root, steps, summary)
     if problems:
         return f"SUMMARY: ERROR — pipeline not exported\nSTATUS: ERROR\n{problems}"
     root = manifest["project_root"]
     _write(root, manifest)
     if not verify:
         return (f"SUMMARY: SUCCESS — pipeline exported, NOT verified\nSTATUS: SUCCESS\n"
-                f"Run it with: {os.path.join(root, 'run_pipeline.sh')}\n" + "\n".join(_limits(manifest)))
+                f"Run it with: {os.path.join(root, 'run_pipeline.sh')}")
     return detached.run_or_detach(f"pipeline replay — {os.path.basename(root)}",
                                   lambda: _replay(root, manifest))

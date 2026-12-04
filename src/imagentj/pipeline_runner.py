@@ -1,21 +1,24 @@
 """
 Replays a project's exported pipeline (pipeline.json) with no agent involved.
 
-    python -m imagentj.pipeline_runner <project_dir> [--input DIR] [--out DIR] [--in-place] [--unattended]
+    python -m imagentj.pipeline_runner <project_dir> [--out DIR] [--in-place]
 
-Every run writes into its own folder, <project>/pipeline_runs/<timestamp>/ (or --out), so
-earlier results are never overwritten. --in-place is the explicit opt-in to overwrite the
-project's own results.
+It always runs on the project's original data. Every run writes into its own folder,
+<project>/pipeline_runs/<timestamp>/ (or --out), so earlier results are never
+overwritten. --in-place is the explicit opt-in to overwrite the project's own results.
 
 pipeline.json is written by the `export_pipeline` tool. Each step has a mode:
 
-  auto    runs every time.
-  frozen  never re-runs; its outputs are reused (a trained model, a one-off
-          parameter sweep). With --out they are copied to the new folder.
-  human   a person works in a window (annotation, picking). Skipped while its
-          outputs exist. On the ORIGINAL data its saved outputs are reused; on
-          NEW data (--input) it opens and the pipeline waits for the person.
-          With --unattended it fails instead of opening a window.
+  auto    runs every time. A Groovy step the user answered dialogs in, or that
+          worked on an image the user had open, carries a `replay` record
+          (dialog_replay): the images are reopened as they were and every dialog
+          is answered as the user answered it.
+  frozen  never re-runs; its outputs are reused (a trained model, the annotation
+          that fed it, a one-off parameter sweep). With --out they are copied to
+          the new folder.
+
+Nobody is at the keyboard during a run: a dialog that is not in a step's record
+stops that step instead of waiting.
 
 Approval gates ("user approved these settings") are not steps at all: the choice
 is already a constant in the script that follows.
@@ -24,10 +27,12 @@ Stdlib only, so it starts without importing the agent stack.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -38,6 +43,8 @@ REPORT_END = "===IMAGENTJ_GROOVY_REPORT_END==="
 SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # the runner's own headlines, as opposed to script/Fiji chatter
 PROGRESS = re.compile(r"\[\d+/\d+\] |PIPELINE FINISHED|Pipeline stopped|ERROR: ")
+
+_current = None          # the step's process, for _on_stop
 
 
 def rewrite(text: str, subs: dict) -> str:
@@ -70,14 +77,35 @@ def _carry(names: list, src_root: str, dst_root: str) -> str:
     return ""
 
 
-def _run_script(step: dict, script: str, orig_dir: str, cwd: str, attended: bool, log) -> str:
+def _record_problem(step: dict, project_dir: str) -> str:
+    """Why a step's recorded run cannot be replayed any more, or ''."""
+    record = os.path.join(project_dir, step["replay"])
+    try:
+        with open(os.path.join(record, "record.json"), encoding="utf-8") as handle:
+            recorded = json.load(handle).get("script_sha256")
+        with open(os.path.join(project_dir, step["script"]), encoding="utf-8") as handle:
+            current = hashlib.sha256(handle.read().encode("utf-8")).hexdigest()
+    except (OSError, ValueError):
+        return f"its recorded run is missing: {record}"
+    if recorded != current:
+        return ("the script was edited after the run its dialog answers were recorded "
+                "from; run it once more in the agent and export the pipeline again")
+    return ""
+
+
+def _run_script(step: dict, script: str, orig_dir: str, cwd: str, project_dir: str,
+                subs: dict, log) -> str:
     """Run one script, streaming its output. Returns an error or ''."""
     env = dict(os.environ, PYTHONUNBUFFERED="1")
     groovy = script.endswith(".groovy")
     if groovy:
         cmd = [sys.executable, "-m", "imagentj.groovy_worker", script, step["name"]]
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [SRC_DIR, env.get("PYTHONPATH", "")]))
-        env["IMAGENTJ_UNATTENDED"] = "0" if attended else "1"
+        env["IMAGENTJ_UNATTENDED"] = "1"           # an unanswered dialog fails, never hangs
+        env.pop("IMAGENTJ_RECORD_DIR", None)
+        if step.get("replay"):
+            env["IMAGENTJ_REPLAY_DIR"] = os.path.join(project_dir, step["replay"])
+            env["IMAGENTJ_REPLAY_SUBS"] = json.dumps(subs)
         if env.get("IMAGENTJ_BATCH_HEAP"):          # launched next to the app's own JVM
             env["IMAGENTJ_JVM_HEAP"] = env["IMAGENTJ_BATCH_HEAP"]
     else:
@@ -91,8 +119,9 @@ def _run_script(step: dict, script: str, orig_dir: str, cwd: str, attended: bool
             env.pop("QT_QPA_PLATFORM_PLUGIN_PATH", None)
             env.pop("QT_PLUGIN_PATH", None)
 
-    proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, errors="replace")
+    global _current
+    proc = _current = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, text=True, errors="replace")
     lines = []
     for line in proc.stdout:
         lines.append(line)
@@ -107,12 +136,15 @@ def _run_script(step: dict, script: str, orig_dir: str, cwd: str, attended: bool
         return f"Fiji exited without a report (code {code})"
     report = out.split(REPORT_BEGIN, 1)[1].split(REPORT_END, 1)[0]
     status = re.search(r"^STATUS: (\w+)", report, re.M)
-    return "" if status and status.group(1) in ("SUCCESS", "WARNING") else \
-        f"Fiji reported {status.group(1) if status else 'no status'}"
+    if status and status.group(1) in ("SUCCESS", "WARNING"):
+        return ""
+    problem = re.search(r"^REPLAY PROBLEM: (.+)$", report, re.M)
+    if problem:
+        return problem.group(1)
+    return f"Fiji reported {status.group(1) if status else 'no status'}"
 
 
-def run(project_dir: str, new_input: str = "", out: str = "", unattended: bool = False,
-        in_place: bool = False) -> int:
+def run(project_dir: str, out: str = "", in_place: bool = False) -> int:
     project_dir = os.path.abspath(project_dir)
     stamp = time.strftime("%Y%m%d_%H%M%S")
     if in_place:
@@ -126,21 +158,6 @@ def run(project_dir: str, new_input: str = "", out: str = "", unattended: bool =
     subs = {}
     if out != recorded_root:                         # new output folder, or the project moved
         subs[recorded_root] = out
-    if new_input:
-        if not manifest.get("input_root"):
-            print("ERROR: this pipeline recorded no input folder, so --input cannot be applied.")
-            return 2
-        subs[manifest["input_root"].rstrip("/")] = os.path.abspath(new_input)
-        named = set(manifest.get("named_inputs") or [])
-        if named:      # scripts name their inputs file by file: anything else would be silently ignored
-            found = {os.path.relpath(os.path.join(d, f), new_input)
-                     for d, _, files in os.walk(new_input) for f in files}
-            if found != named:
-                print("ERROR: this pipeline names its input files one by one, so the new folder must "
-                      "hold exactly the same file names.\n"
-                      f"  not handled by the pipeline: {sorted(found - named)[:20]}\n"
-                      f"  expected but missing: {sorted(named - found)[:20]}")
-                return 2
 
     run_dir = os.path.join(out, "logs", f"pipeline_run_{stamp}")
     os.makedirs(run_dir, exist_ok=True)
@@ -150,6 +167,20 @@ def run(project_dir: str, new_input: str = "", out: str = "", unattended: bool =
         print(msg, flush=True)
         log_file.write(msg + "\n")
         log_file.flush()
+
+    def _on_stop(signum, _frame):
+        # The GUI's Stop signals our whole process group. Collect the step's exit here:
+        # once this process is gone it would be re-parented to the container's PID 1
+        # (the app itself), which never reaps it, and linger as a zombie.
+        if _current is not None and _current.poll() is None:
+            try:
+                _current.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                _current.kill()
+                _current.wait()
+        log(f"Pipeline stopped — Stop was pressed. Log: {log_file.name}")
+        sys.exit(128 + signum)
+    signal.signal(signal.SIGTERM, _on_stop)
 
     if out != project_dir:
         # scripts expect the workspace folders the agent's setup created; mirror the empty tree
@@ -163,27 +194,25 @@ def run(project_dir: str, new_input: str = "", out: str = "", unattended: bool =
     steps = manifest["steps"]
     for number, step in enumerate(steps, 1):
         head = f"[{number}/{len(steps)}] {step['name']}"
-        mode, produces = step.get("mode", "auto"), step.get("produces", [])
-        attended = False
+        produces = step.get("produces", [])
 
-        if mode in ("frozen", "human"):
-            done = all(_present(os.path.join(out, rel)) for rel in produces)
-            reuse = mode == "frozen" or not new_input      # same data: the saved work is valid
-            if done or reuse:
-                error = "" if done else _carry(produces, project_dir, out)
-                if error:
-                    log(f"{head}: FAILED — {error}")
-                    return 1
-                log(f"{head}: skipped ({mode}; outputs reused)")
-                continue
-            if unattended:
-                log(f"{head}: FAILED — this step needs a person on new data and "
-                    f"--unattended was given.")
+        # "human" is what pipelines exported for new data called a hand-done step; on
+        # the original data its saved work is reused, exactly like a frozen step
+        if step.get("mode", "auto") in ("frozen", "human"):
+            error = _carry(produces, project_dir, out)
+            if error:
+                log(f"{head}: FAILED — {error}")
+                log(f"Pipeline stopped. Log: {log_file.name}")
                 return 1
-            log(f"{head}: WAITING FOR YOU — work in the window, then close it to continue.")
-            attended = True
-        else:
-            log(f"{head}: running")
+            log(f"{head}: skipped (frozen; outputs reused)")
+            continue
+
+        error = _record_problem(step, project_dir) if step.get("replay") else ""
+        if error:
+            log(f"{head}: FAILED — {error}")
+            log(f"Pipeline stopped. Log: {log_file.name}")
+            return 1
+        log(f"{head}: running" + (" (replaying your recorded answers)" if step.get("replay") else ""))
 
         original = os.path.join(project_dir, step["script"])
         script = original
@@ -200,7 +229,7 @@ def run(project_dir: str, new_input: str = "", out: str = "", unattended: bool =
         started = time.time()
         cwd = os.path.join(out, step.get("cwd") or "")
         os.makedirs(cwd, exist_ok=True)
-        error = _run_script(step, script, os.path.dirname(original), cwd, attended, log)
+        error = _run_script(step, script, os.path.dirname(original), cwd, project_dir, subs, log)
         if not error:
             missing = [rel for rel in produces if not _present(os.path.join(out, rel))]
             if missing:
@@ -218,15 +247,18 @@ def run(project_dir: str, new_input: str = "", out: str = "", unattended: bool =
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("project_dir")
-    parser.add_argument("--input", default="", help="run on this folder instead of the original data")
     parser.add_argument("--out", default="", help="write results here (default: <project>/pipeline_runs/<time>)")
     parser.add_argument("--in-place", action="store_true",
                         help="overwrite the project's own results instead of writing a new run folder")
-    parser.add_argument("--unattended", action="store_true", help="never open a window; fail instead")
     args = parser.parse_args()
-    if args.in_place and (args.input or args.out):
-        parser.error("--in-place overwrites the original results; it cannot be combined with --input or --out")
-    sys.exit(run(args.project_dir, args.input, args.out, args.unattended, args.in_place))
+    if args.in_place and args.out:
+        parser.error("--in-place overwrites the original results; it cannot be combined with --out")
+    if os.environ.get("IMAGENTJ_PIPELINE_GROUP") == "1":
+        # Started by the GUI: lead a process group of our own, so Stop can end this run
+        # together with the Fiji and Python processes it started (os.killpg). Not done
+        # from a terminal, where it would take the run out of reach of Ctrl-C.
+        os.setpgrp()
+    sys.exit(run(args.project_dir, args.out, args.in_place))
 
 
 if __name__ == "__main__":
