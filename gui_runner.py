@@ -170,6 +170,7 @@ class MessageBubble(QFrame):
         'ai':     dict(bg='#ecf0f1', fg='#2c3e50', align='left',  label='AI'),
         'system': dict(bg='transparent', fg='#7f8c8d', align='left', label=None),
         'error':  dict(bg='#fdecea', fg='#c0392b',  align='left',  label='Error'),
+        'pipeline': dict(bg='#ecf0f1', fg='#2c3e50', align='left', label='Pipeline'),
     }
 
     def __init__(self, text: str, role: str = 'ai', parent=None):
@@ -1105,6 +1106,34 @@ class ImageJAgentGUI(QWidget):
                           "stop part-way or be incomplete."]
         return "\n".join(lines), "\n".join(outputs)
 
+    @staticmethod
+    def _pipeline_finish_message(code: int, headlines: list, manifest: dict, out: str) -> tuple:
+        """(role, text) of the bubble that closes a run. The step headlines above it are
+        grey system lines, easy to miss; this is the part the user actually reads."""
+        steps = manifest.get("steps", [])
+        if code:
+            failed = next((h for h in reversed(headlines) if "FAILED" in h or "ERROR" in h),
+                          f"the runner exited with code {code}")
+            log_line = next((h for h in reversed(headlines) if h.startswith("Pipeline stopped")), "")
+            text = f"**Pipeline stopped.** {failed}"
+            if log_line:
+                text += f"\n\nLog: `{log_line.split('Log:', 1)[-1].strip()}`"
+            return "error", text
+
+        reused = sum("skipped" in h for h in headlines)
+        text = f"**Pipeline finished** — {len(steps) - reused} of {len(steps)} steps ran."
+        if reused:
+            text += (f" {reused} step{'s' if reused > 1 else ''} reused saved results instead of "
+                     "running again (frozen or manual steps).")
+        made = [rel for rel in manifest.get("outputs") or []
+                if os.path.exists(os.path.join(out, rel))]
+        if made:
+            shown = "\n".join(f"- `{rel}`" for rel in made[:15])
+            more = f"\n- … and {len(made) - 15} more" if len(made) > 15 else ""
+            text += f"\n\nResults:\n{shown}{more}"
+        text += f"\n\nFolder: `{out}`"
+        return "pipeline", text
+
     def _run_pipeline(self):
         from PySide6.QtWidgets import QFileDialog
         from PySide6.QtCore import QProcess
@@ -1165,8 +1194,9 @@ class ImageJAgentGUI(QWidget):
             _read()
             self._pipeline_proc = None
             self._set_pipeline_project(self._pipeline_project)   # this chat may have none
-            if code:
-                self.chat_scroll.add_message("system", f"Pipeline failed (exit code {code}).")
+            if self.current_thread_id == thread_id:  # the user may have moved to another chat
+                self.chat_scroll.add_message(
+                    *self._pipeline_finish_message(code, headlines, manifest, out))
             # tell the agent, without spending a turn: it reads this on the user's next message
             note = ("[Automatic note — no reply needed] The user ran this project's exported "
                     f"pipeline with the Run Pipeline button, without the agent, on {data}. "
