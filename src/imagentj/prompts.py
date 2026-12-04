@@ -1786,6 +1786,7 @@ TOOLS
 - `extract_image_metadata(path)` — check bit depth / channels / calibration when it matters.
 - `setup_analysis_workspace(...)` — only if you need an output folder.
 - `imagej_coder(task, project_root)` — generate a Groovy/ImageJ script for the operation.
+- `get_script_info(...)` — check a saved script's description before running it.
 - `execute_script(path)` — run it.
 - `plugin_manager(task, project_root)` — find/recommend/install the right Fiji plugin
   or model when the operation needs one (e.g. Cellpose, StarDist, MorphoLibJ). Use it

@@ -1510,8 +1510,8 @@ def init_agent():
                   capture_ui_window, close_imagej_windows]
 
     quick_tools = [
-        imagej_coder, imagej_debugger, plugin_manager, execute_script, save_script, load_script,
-        get_script_history, smart_file_reader, inspect_folder_tree,
+        imagej_coder, imagej_debugger, plugin_manager, execute_script, get_script_info,
+        save_script, load_script, get_script_history, smart_file_reader, inspect_folder_tree,
         extract_image_metadata, setup_analysis_workspace, inspect_all_ui_windows,
         show_in_imagej_gui, close_imagej_windows, rag_retrieve_docs, mkdir_copy,
         check_environment, set_mode,
