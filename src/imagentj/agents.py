@@ -59,6 +59,7 @@ from .tools import (
     NarrationReminderMiddleware, PhaseGuardMiddleware, ToolOutputLimitMiddleware,
     BioRefusalRetryMiddleware, InterjectMiddleware,
     update_state_ledger, read_state_ledger, set_ledger_metadata, get_ledger_context,
+    export_pipeline,
     check_environment,
     set_dialog_vision_llm,
     get_mcp_tools,
@@ -1484,6 +1485,7 @@ def init_agent():
         update_state_ledger,
         read_state_ledger,
         set_ledger_metadata,
+        export_pipeline,
     ]
 
     # ── Tool sets per mode ───────────────────────────────────────────────────
@@ -1630,6 +1632,7 @@ def init_agent():
             update_state_ledger,
             read_state_ledger,
             set_ledger_metadata,
+            export_pipeline,
             *registered_tools,
         ]),
 

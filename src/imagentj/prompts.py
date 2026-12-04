@@ -1560,6 +1560,7 @@ STATE LEDGER — your persistent project memory:
 {{STATE_LEDGER_METADATA_ENTRY}}
 - update_state_ledger(project_root, phase, step, status, details, ...): Log a completed/failed step with its script path, outputs, and parameters. Call AFTER every significant action.
 - read_state_ledger(project_root): Retrieve the full project state. Call BEFORE starting any new phase or when you need to recall what has been done.
+- export_pipeline(project_root, steps): Phase 6, MANDATORY. Exports the final scripts as a pipeline the user re-runs with one click, and replays it to prove it works without you.
 
 MANDATORY METADATA RECORDING — failure to do this is the most common cause of the coder picking the wrong channel or inventing a wrong file path. As soon as the information is known (Phase 1 user answer, Phase 4a IO check, or extract_image_metadata return) call set_ledger_metadata with:
   - channels=[{index, name, marker, color?, purpose?}, ...] — ONE entry per channel for every multi-channel dataset (e.g. [{"index":1,"name":"DAPI","marker":"DAPI","purpose":"nuclei"},{"index":2,"name":"actin","marker":"phalloidin-AF488","purpose":"cytoskeleton"}]). Pass the FULL list each time (passing it replaces the existing one).
@@ -1627,7 +1628,7 @@ project — route it to quick mode via ROUTING instead of running these phases.)
 | 4c — Statistics         | After all processing complete | `/app/skills/workflow/supervisor_pipeline_phases/phase_4c_statistics.md` |
 | 4d — Plotting           | After Statistics_Results.csv confirmed | `/app/skills/workflow/supervisor_pipeline_phases/phase_4d_plotting.md` |
 | 5 — Summarise           | After all figures generated | `/app/skills/workflow/supervisor_pipeline_phases/phase_5_summarization.md` |
-| 6 — Document            | Before QA | `/app/skills/workflow/supervisor_pipeline_phases/phase_6_documentation.md` |
+| 6 — Document + export  | Before QA. The project is NOT finished until export_pipeline has returned SUCCESS | `/app/skills/workflow/supervisor_pipeline_phases/phase_6_documentation.md` |
 {{QA_PHASE_ROW}}
 A `[PHASE GUARD]` reminder may appear in your context if you appear to be
 operating in a phase whose file you have not read recently. When it does:

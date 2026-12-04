@@ -444,6 +444,15 @@ class MetricsPanelWidget(QWidget):
         )
         root.addWidget(self._btn_report)
 
+        self._btn_pipeline = QPushButton("Run Pipeline")
+        self._btn_pipeline.setStyleSheet(
+            "QPushButton { padding: 4px; background-color: #27ae60; "
+            "color: white; border-radius: 3px; font-size: 11px; } "
+            "QPushButton:disabled { background-color: #d5d8dc; color: #8a8f94; }"
+        )
+        self._btn_pipeline.setEnabled(False)     # until this chat has exported a pipeline
+        root.addWidget(self._btn_pipeline)
+
         sep2 = QFrame()
         sep2.setFrameShape(QFrame.HLine)
         sep2.setFrameShadow(QFrame.Sunken)
@@ -890,6 +899,7 @@ class ImageJAgentGUI(QWidget):
         self.metrics_panel.setMaximumWidth(250)
         self.metrics_panel._btn_save.clicked.connect(self._save_report)
         self.metrics_panel._btn_report.clicked.connect(self._open_feedback_dialog)
+        self.metrics_panel._btn_pipeline.clicked.connect(self._run_pipeline)
         self.metrics_panel.qa_toggled.connect(self._on_qa_toggled)
         self.metrics_panel.vision_toggled.connect(self._on_vision_toggled)
 
@@ -977,6 +987,7 @@ class ImageJAgentGUI(QWidget):
         self.chat_scroll.clear_messages()
         self.chat_scroll.add_message('ai', intro_message)
         self._set_vision_checkbox(False)
+        self._set_pipeline_project("")
 
         self.history_panel.populate(self.history_manager.list_threads())
         self.history_panel.set_active(thread_id)
@@ -1014,6 +1025,11 @@ class ImageJAgentGUI(QWidget):
             # Scroll to the last bubble once all messages are laid out
             self.chat_scroll.scroll_to_bottom()
 
+        exported = [tc.get("args", {}).get("project_root", "") for msg in messages
+                    for tc in (getattr(msg, "tool_calls", None) or [])
+                    if isinstance(tc, dict) and tc.get("name") == "export_pipeline"]
+        self._set_pipeline_project(exported[-1] if exported else "")
+
         self.history_panel.set_active(thread_id)
 
     # ------------------------------------------------------------------
@@ -1043,6 +1059,136 @@ class ImageJAgentGUI(QWidget):
             )
             return
         self._load_thread(thread_id)
+
+    # ------------------------------------------------------------------
+    # One-click pipeline (imagentj.pipeline_runner) — no agent involved
+    # ------------------------------------------------------------------
+
+    _pipeline_project = ""        # the project this chat exported a pipeline for
+    _pipeline_proc = None
+
+    def _set_pipeline_project(self, project: str):
+        """The button is live only when THIS chat exported a pipeline and it is on disk."""
+        self._pipeline_project = project or ""
+        ready = bool(project) and os.path.isfile(os.path.join(project, "pipeline.json"))
+        button = self.metrics_panel._btn_pipeline
+        button.setEnabled(ready and self._pipeline_proc is None)
+        button.setToolTip(
+            f"Re-run the pipeline of {os.path.basename(project.rstrip('/'))} without the agent"
+            if ready else "Available once the agent has exported a pipeline in this chat")
+
+    @staticmethod
+    def _pipeline_overview(manifest: dict, data: str, out: str) -> tuple:
+        """(summary, full output list) shown before a run."""
+        kinds = {"frozen": " — reused from the original run, not repeated",
+                 "human": " — done by hand: reused on the original data, you redo it on new data"}
+        lines = ([manifest["summary"], ""] if manifest.get("summary") else []) + ["Steps, in order:"]
+        for number, step in enumerate(manifest["steps"], 1):
+            where = "Fiji" if step["script"].endswith(".groovy") else "Python"
+            lines.append(f"  {number}. {step.get('does') or step['name']}  [{where}]"
+                         f"{kinds.get(step.get('mode'), '')}")
+        files = sum(len(f) for _, _, f in os.walk(data)) if data else 0
+        lines += ["", f"Input: {data or 'not recorded'}" + (f"  ({files} files)" if data else ""),
+                  f"Output folder: {out}", "Earlier results are kept; nothing is overwritten."]
+        outputs = manifest.get("outputs") or []
+        if outputs:
+            folders = {}
+            for rel in outputs:
+                folders[os.path.dirname(rel) or "."] = folders.get(os.path.dirname(rel) or ".", 0) + 1
+            lines += ["", f"It will produce {len(outputs)} files:"]
+            lines += [f"  {folder}/  ({count})" for folder, count in sorted(folders.items())]
+        if manifest.get("named_inputs"):
+            lines += ["", "Note: this pipeline only accepts input folders with exactly the "
+                          "original file names."]
+        if not manifest.get("verified"):
+            lines += ["", "WARNING: this pipeline was never test-run successfully; it may "
+                          "stop part-way or be incomplete."]
+        return "\n".join(lines), "\n".join(outputs)
+
+    def _run_pipeline(self):
+        from PySide6.QtWidgets import QFileDialog
+        from PySide6.QtCore import QProcess
+        project = self._pipeline_project
+        try:
+            with open(os.path.join(project, "pipeline.json"), encoding="utf-8") as handle:
+                manifest = json.load(handle)
+        except (OSError, ValueError):
+            self._set_pipeline_project("")
+            return
+        box = QMessageBox(QMessageBox.Question, "Run pipeline", "Which data should it run on?")
+        same = box.addButton("Original data", QMessageBox.AcceptRole)
+        new = box.addButton("New data…", QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Cancel)
+        box.exec()
+        data = manifest.get("input_root", "")
+        out = os.path.join(project, "pipeline_runs", time.strftime("%Y%m%d_%H%M%S"))
+        args = ["-m", "imagentj.pipeline_runner", project, "--out", out]
+        if box.clickedButton() is new:
+            data = QFileDialog.getExistingDirectory(self, "Folder with the NEW input data", "/data")
+            if not data:
+                return
+            args += ["--input", data]
+        elif box.clickedButton() is not same:
+            return
+
+        summary, outputs = self._pipeline_overview(manifest, data, out)
+        box = QMessageBox(QMessageBox.Information,
+                          f"Pipeline of {os.path.basename(project.rstrip('/'))}", summary)
+        if outputs:
+            box.setDetailedText(outputs)
+        agree = box.addButton("Agree and run", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Cancel)
+        box.exec()
+        if box.clickedButton() is not agree:
+            return
+
+        from PySide6.QtCore import QProcessEnvironment
+        from imagentj.tools.script_tools import _batch_env
+        from imagentj.pipeline_runner import PROGRESS
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        env = QProcessEnvironment.systemEnvironment()
+        # this app's own Fiji is running: give the pipeline the batch-sized heap
+        env.insert("IMAGENTJ_BATCH_HEAP", _batch_env()["IMAGENTJ_JVM_HEAP"])
+        proc.setProcessEnvironment(env)
+        headlines = []
+        thread_id = self.current_thread_id
+
+        def _read():
+            for line in bytes(proc.readAllStandardOutput()).decode(errors="replace").splitlines():
+                # step headlines and the final verdict; script chatter stays in run.log
+                if PROGRESS.match(line):
+                    headlines.append(line)
+                    self.chat_scroll.add_message("system", line)
+
+        def _done(code, _status):
+            _read()
+            self._pipeline_proc = None
+            self._set_pipeline_project(self._pipeline_project)   # this chat may have none
+            if code:
+                self.chat_scroll.add_message("system", f"Pipeline failed (exit code {code}).")
+            # tell the agent, without spending a turn: it reads this on the user's next message
+            note = ("[Automatic note — no reply needed] The user ran this project's exported "
+                    f"pipeline with the Run Pipeline button, without the agent, on {data}. "
+                    + (f"It FAILED: {next((h for h in reversed(headlines) if 'FAILED' in h or 'ERROR' in h), f'exit code {code}')}"
+                       if code else "It finished successfully.")
+                    + f" Outputs and logs: {out}")
+            try:
+                from langchain_core.messages import HumanMessage
+                if self._agent_is_busy():            # mid-turn: hand it over as a note
+                    interject.post(thread_id, note)
+                    return
+                self.supervisor.update_state({"configurable": {"thread_id": thread_id}},
+                                             {"messages": [HumanMessage(content=note)]})
+            except Exception:
+                log.exception("could not record the pipeline run in the chat")
+
+        proc.readyReadStandardOutput.connect(_read)
+        proc.finished.connect(_done)
+        self._pipeline_proc = proc
+        self.metrics_panel._btn_pipeline.setEnabled(False)
+        self.chat_scroll.add_message("system", f"Running pipeline of {os.path.basename(project)} …")
+        proc.start(sys.executable, args)
 
     # ------------------------------------------------------------------
     # Report export
@@ -1553,6 +1699,8 @@ class ImageJAgentGUI(QWidget):
                         args = tc.get("args", {}) if isinstance(tc, dict) else getattr(tc, "args", {})
 
                         # routing announcement for deepagents "task" tool
+                        if name == "export_pipeline":
+                            self._pipeline_project = args.get("project_root", "")
                         if name == "task":
                             agent_type = args.get("subagent_type", "Specialist")
                             desc       = args.get("description", "")
@@ -1574,6 +1722,8 @@ class ImageJAgentGUI(QWidget):
     
                 if name == "setup_analysis_workspace":
                     self._tracker_cb.notify_workspace_created(str(content))
+                if name == "export_pipeline":
+                    self._set_pipeline_project(self._pipeline_project)
     
                 # Always stop the heartbeat when any tool (subagent or not) finishes
                 if name in _SUBAGENT_TOOLS:
