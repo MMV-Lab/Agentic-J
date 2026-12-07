@@ -40,6 +40,7 @@ import re
 import shutil
 import threading
 import time
+import zipfile
 from typing import Optional
 
 REPLAY_DIR = os.path.join("logs", "replay")
@@ -125,7 +126,10 @@ def describe(record: dict) -> list:
         lines.append("restores the ROI Manager")
     for answer in record["answers"]:
         commands = _macro_commands(answer.get("macro", ""))
-        if commands:
+        if answer.get("state"):
+            lines.append(f"puts Fiji back as you left it during '{answer['title']}': "
+                         + _describe_snapshot(answer["state"]))
+        elif commands:
             lines.append(f"repeats what you did in Fiji during '{answer['title']}': "
                          + "; ".join(_show(c) for c in commands[:6])
                          + (f" (+{len(commands) - 6} more)" if len(commands) > 6 else ""))
@@ -137,6 +141,28 @@ def describe(record: dict) -> list:
         if button != "ok":
             text += f" [{button}]"
         lines.append(text)
+    return lines
+
+
+def describe_handwork(record: dict) -> list:
+    """What the person did in the recorded run, for a step whose result is reused
+    instead of replayed."""
+    lines = [f"you prepared '{image['title']}' by hand"
+             for image in record["state"].get("images", [])]
+    for answer in record["answers"]:
+        if answer.get("kind") == "MessageDialog":
+            continue
+        values = [f"{label} = {_show(value)}" for label, value in answer.get("labelled", [])]
+        commands = _macro_commands(answer.get("macro", ""))
+        if answer.get("state"):
+            lines.append(f"you worked in Fiji during '{answer['title']}' and left: "
+                         + _describe_snapshot(answer["state"]))
+        elif commands:
+            lines.append(f"you worked in Fiji during '{answer['title']}': "
+                         + "; ".join(_show(c) for c in commands[:6]))
+        else:
+            lines.append(f"you answered '{answer['title']}'"
+                         + (": " + ", ".join(values) if values else ""))
     return lines
 
 
@@ -274,6 +300,247 @@ def _read_answer(window, kind: str) -> dict:
     return answer
 
 
+# ── Fiji as the user left it when a pause ended ──────────────────────────────
+#
+# Replaying the user's actions cannot be complete (Fiji's Recorder writes nothing for
+# freehand or brush selections, pencil strokes, moved ROIs ...). What the script reads
+# after the pause is the STATE they left, so that is what is kept and put back.
+
+def _lets_user_work(window, kind: str) -> bool:
+    if kind == "WaitForUserDialog":
+        return True
+    try:
+        return isinstance(window, _j("ij.gui.NonBlockingGenericDialog"))
+    except Exception:
+        return False
+
+
+def _open_images() -> list:
+    """[((title, nth window with that title), ImagePlus)] in window order."""
+    WindowManager = _j("ij.WindowManager")
+    seen, images = {}, []
+    for image_id in (WindowManager.getIDList() or []):
+        imp = WindowManager.getImage(image_id)
+        if imp is None:
+            continue
+        title = str(imp.getTitle())
+        seen[title] = seen.get(title, -1) + 1
+        images.append(((title, seen[title]), imp))
+    return images
+
+
+def _pixel_hash(imp):
+    stack = imp.getStack()
+    if stack.isVirtual():
+        # shortcut: edits to a virtual stack are not detected, hash slices on demand
+        # if hand-edited virtual stacks ever need replaying
+        return None
+    Arrays = _j("java.util.Arrays")
+    return ([int(imp.getType()), int(imp.getWidth()), int(imp.getHeight()),
+             int(imp.getNChannels()), int(imp.getNSlices()), int(imp.getNFrames())]
+            + [int(Arrays.hashCode(stack.getPixels(i)))
+               for i in range(1, int(stack.getSize()) + 1)])
+
+
+def _save_tiff_copy(imp, path: str) -> None:
+    # FileSaver renames the window after what it saved and marks it saved; undo that
+    title, original, changes = imp.getTitle(), imp.getOriginalFileInfo(), imp.changes
+    saver = _j("ij.io.FileSaver")(imp)
+    saved = saver.saveAsTiffStack(path) if imp.getStackSize() > 1 else saver.saveAsTiff(path)
+    imp.setTitle(title)
+    imp.setFileInfo(original)
+    imp.changes = changes
+    if not saved:
+        raise RuntimeError(f"could not save a copy of '{title}'")
+
+
+def _save_manager(manager, path: str) -> list:
+    """Every entry, in list order, and which ones were selected. Not the manager's
+    own Save: that writes only the selected entries, a lone entry as a bare .roi,
+    and a line into Fiji's Recorder."""
+    RoiEncoder = _j("ij.io.RoiEncoder")
+    with zipfile.ZipFile(path, "w") as archive:
+        for index, roi in enumerate(manager.getRoisAsArray()):
+            archive.writestr(f"{index:05d}.roi", bytes(RoiEncoder.saveAsByteArray(roi)))
+    return [int(i) for i in manager.getSelectedIndexes()]
+
+
+def _load_manager(manager, saved: str, selected=None) -> None:
+    manager.reset()
+    RoiDecoder = _j("ij.io.RoiDecoder")
+    if not zipfile.is_zipfile(saved):
+        # a record made with the manager's own Save and one entry: a bare .roi
+        manager.addRoi(RoiDecoder.open(saved))
+        return
+    with zipfile.ZipFile(saved) as archive:
+        for name in sorted(archive.namelist()):
+            if name.lower().endswith(".roi"):
+                manager.addRoi(RoiDecoder.openFromByteArray(archive.read(name)))
+    if selected:
+        manager.setSelectedIndexes(selected)
+
+
+def _snapshot(folder: str, prefix: str, baseline: dict) -> dict:
+    """Everything a script can read back after a pause. `baseline` maps the images
+    open when the pause began to their pixel hash; pixels are saved only for images
+    that are new or changed since then."""
+    WindowManager = _j("ij.WindowManager")
+    RoiEncoder = _j("ij.io.RoiEncoder")
+    NO_THRESHOLD = float(_j("ij.process.ImageProcessor").NO_THRESHOLD)
+    RGB = _j("ij.ImagePlus").COLOR_RGB
+    current = WindowManager.getCurrentImage()
+    state = {"images": [], "active": None, "roi_manager": None, "results": None}
+    for number, (key, imp) in enumerate(_open_images()):
+        entry = {"title": key[0], "nth": key[1],
+                 "position": [int(imp.getChannel()), int(imp.getSlice()), int(imp.getFrame())],
+                 "roi": None, "overlay": [], "threshold": None, "display": None}
+        pixels = _pixel_hash(imp)
+        if key not in baseline or (pixels is not None and pixels != baseline[key]):
+            entry["file"] = f"{prefix}_img{number}.tif"
+            _save_tiff_copy(imp, os.path.join(folder, entry["file"]))
+        roi = imp.getRoi()
+        if roi is not None:
+            name = f"{prefix}_img{number}.roi"
+            if RoiEncoder.save(roi, os.path.join(folder, name)):
+                entry["roi"] = name
+        overlay = imp.getOverlay()
+        for index in range(int(overlay.size()) if overlay is not None else 0):
+            name = f"{prefix}_img{number}_overlay{index}.roi"
+            if RoiEncoder.save(overlay.get(index), os.path.join(folder, name)):
+                entry["overlay"].append(name)
+        low = float(imp.getProcessor().getMinThreshold())
+        if low != NO_THRESHOLD:
+            entry["threshold"] = [low, float(imp.getProcessor().getMaxThreshold())]
+        if imp.getType() != RGB:
+            if imp.isComposite():
+                entry["display"] = [[float(lut.min), float(lut.max)] for lut in imp.getLuts()]
+                entry["display_mode"] = int(imp.getDisplayMode())
+            else:
+                entry["display"] = [[float(imp.getDisplayRangeMin()),
+                                     float(imp.getDisplayRangeMax())]]
+        if current is not None and imp.getID() == current.getID():
+            state["active"] = [key[0], key[1]]
+        state["images"].append(entry)
+    manager = _j("ij.plugin.frame.RoiManager").getInstance()
+    if manager is not None:
+        state["roi_manager"] = ""                       # open but empty
+        if manager.getCount() > 0:
+            state["roi_manager"] = f"{prefix}_RoiSet.zip"
+            state["roi_manager_selected"] = _save_manager(
+                manager, os.path.join(folder, state["roi_manager"]))
+    table = _j("ij.measure.ResultsTable").getResultsTable()
+    if table is not None and table.size() > 0:
+        # as numbers, not through a CSV: saving a table rounds to its display precision
+        # shortcut: one Java call per cell, export per column if tables get huge
+        columns = [str(h) for h in table.getHeadings() if str(h) not in ("", " ", "Label")]
+        rows = []
+        for row in range(int(table.size())):
+            cells = []
+            for column in columns:
+                value = float(table.getValue(column, row))
+                cells.append(str(table.getStringValue(column, row)) if value != value else value)
+            label = table.getLabel(row)
+            rows.append([None if label is None else str(label), cells])
+        state["results"] = f"{prefix}_results.json"
+        with open(os.path.join(folder, state["results"]), "w", encoding="utf-8") as handle:
+            json.dump({"columns": columns, "rows": rows}, handle)
+    return state
+
+
+def _apply_snapshot(folder: str, state: dict) -> Optional[str]:
+    """Put Fiji back as recorded. Returns a reason when that is not possible."""
+    IJ = _j("ij.IJ")
+    WindowManager = _j("ij.WindowManager")
+    RoiDecoder = _j("ij.io.RoiDecoder")
+    NO_LUT_UPDATE = _j("ij.process.ImageProcessor").NO_LUT_UPDATE
+    now = dict(_open_images())
+    wanted = {(e["title"], e["nth"]) for e in state["images"]}
+    for key, imp in now.items():
+        if key not in wanted:                 # the user closed it during the pause
+            imp.changes = False
+            imp.close()
+    for entry in state["images"]:
+        key = (entry["title"], entry["nth"])
+        imp = now.get(key)
+        saved = (IJ.openImage(os.path.join(folder, entry["file"]))
+                 if entry.get("file") else None)
+        if imp is None:
+            if saved is None:
+                return f"image '{entry['title']}' of the recorded run is not open"
+            imp = saved                       # an image the user made during the pause
+            imp.setTitle(entry["title"])
+            imp.show()
+        elif saved is not None:               # pixels the user changed
+            imp.setStack(saved.getStack(), saved.getNChannels(), saved.getNSlices(),
+                         saved.getNFrames())
+            imp.setCalibration(saved.getCalibration())
+        if entry.get("display"):
+            if len(entry["display"]) > 1:
+                imp.setDisplayMode(entry.get("display_mode", imp.getDisplayMode()))
+                for channel, (low, high) in enumerate(entry["display"], start=1):
+                    imp.setC(channel)
+                    imp.setDisplayRange(low, high)
+            else:
+                imp.setDisplayRange(*entry["display"][0])
+        imp.setPosition(*entry["position"])
+        if entry.get("threshold"):
+            imp.getProcessor().setThreshold(entry["threshold"][0], entry["threshold"][1],
+                                            NO_LUT_UPDATE)
+        else:
+            imp.getProcessor().resetThreshold()
+        overlay = None
+        if entry.get("overlay"):
+            overlay = _j("ij.gui.Overlay")()
+            for name in entry["overlay"]:
+                overlay.add(RoiDecoder.open(os.path.join(folder, name)))
+        imp.setOverlay(overlay)
+        if entry.get("roi"):
+            imp.setRoi(RoiDecoder.open(os.path.join(folder, entry["roi"])))
+        else:
+            imp.deleteRoi()
+        imp.updateAndDraw()
+    RoiManager = _j("ij.plugin.frame.RoiManager")
+    if state.get("roi_manager"):
+        _load_manager(RoiManager.getRoiManager(), os.path.join(folder, state["roi_manager"]),
+                      state.get("roi_manager_selected"))
+    elif RoiManager.getInstance() is not None:
+        RoiManager.getInstance().reset()
+    table = _j("ij.measure.ResultsTable").getResultsTable()
+    if state.get("results"):
+        with open(os.path.join(folder, state["results"]), encoding="utf-8") as handle:
+            saved_table = json.load(handle)
+        table.reset()
+        for label, cells in saved_table["rows"]:
+            table.incrementCounter()
+            if label is not None:
+                table.addLabel(label)
+            for column, value in zip(saved_table["columns"], cells):
+                table.addValue(column, value)
+        table.show("Results")
+    elif table is not None and table.size() > 0:
+        table.reset()
+    if state.get("active"):
+        active = dict(_open_images()).get(tuple(state["active"]))
+        if active is not None and active.getWindow() is not None:
+            WindowManager.setCurrentWindow(active.getWindow())
+    return None
+
+
+def _describe_snapshot(state: dict) -> str:
+    parts = []
+    for entry in state["images"]:
+        bits = [name for name, key in (("edited pixels", "file"), ("selection", "roi"),
+                                       ("overlay", "overlay"), ("threshold", "threshold"))
+                if entry.get(key)]
+        if bits:
+            parts.append(f"'{entry['title']}' with its {', '.join(bits)}")
+    if state.get("roi_manager"):
+        parts.append("the ROI Manager")
+    if state.get("results"):
+        parts.append("the Results table")
+    return "; ".join(parts) or "the open images"
+
+
 class _Watcher:
     """Polls the AWT window list on its own thread, like _WindowMonitor does."""
 
@@ -326,6 +593,9 @@ class Recording(_Watcher):
         self._recorder = None        # Fiji's Recorder, hidden, when we started it
         self._recorder_flag = None   # Recorder.record as it was before the run
         self._text_at_open: dict = {}
+        self._baseline: dict = {}    # order -> {image key: pixel hash} when a pause opened
+        self._snaps: dict = {}       # order -> Fiji's state when the user ended the pause
+        self._hook = None
         self.note = ""
 
     def start(self):
@@ -337,7 +607,56 @@ class Recording(_Watcher):
             except Exception as exc:     # never fail the user's run over a record
                 self.note = f"open images were not captured ({exc})"
         self._start_recorder()
+        self._start_hook()
         return super().start()
+
+    # -- the moment the user ends a pause --------------------------------------
+    #
+    # The poll notices a closed dialog up to an interval late, when the script may
+    # already have changed the images. An AWT event listener sees the click or key
+    # BEFORE the dialog does, so the state is saved while the script still waits.
+
+    def _start_hook(self) -> None:
+        try:
+            from jpype import JProxy
+            self._hook = JProxy("java.awt.event.AWTEventListener",
+                                dict={"eventDispatched": self._on_event})
+            AWTEvent = _j("java.awt.AWTEvent")
+            _j("java.awt.Toolkit").getDefaultToolkit().addAWTEventListener(
+                self._hook, AWTEvent.MOUSE_EVENT_MASK | AWTEvent.KEY_EVENT_MASK
+                | AWTEvent.WINDOW_EVENT_MASK)
+        except Exception as exc:
+            self._hook = None
+            self.note = (self.note + "; " if self.note else "") + f"no pause hook ({exc})"
+
+    def _stop_hook(self) -> None:
+        if self._hook is not None:
+            try:
+                _j("java.awt.Toolkit").getDefaultToolkit().removeAWTEventListener(self._hook)
+            except Exception:
+                pass
+
+    def _on_event(self, event) -> None:
+        try:
+            kind = int(event.getID())
+            if kind == 401:                                   # KEY_PRESSED
+                if int(event.getKeyCode()) not in (10, 27):   # Enter, Escape
+                    return
+            elif kind not in (501, 201):                      # MOUSE_PRESSED, WINDOW_CLOSING
+                return
+            source = event.getSource()
+            Window = _j("java.awt.Window")
+            window = (source if isinstance(source, Window)
+                      else _j("javax.swing.SwingUtilities").getWindowAncestor(source))
+            entry = self._open.get(_wid(window)) if window is not None else None
+            if entry and entry[0] not in self._answers and _lets_user_work(window, entry[2]):
+                self._take_snapshot(entry[0])
+        except Exception as exc:          # never break the user's click over a record
+            self.note = (self.note + "; " if self.note else "") + f"pause state not saved ({exc})"
+
+    def _take_snapshot(self, order: int) -> None:
+        self._snaps[order] = _snapshot(self._pending, f"pause_{order}",
+                                       self._baseline.get(order, {}))
 
     # -- Fiji's Recorder: what the user does by hand while a script waits -------
 
@@ -379,10 +698,23 @@ class Recording(_Watcher):
             if kind:
                 self._open[wid] = (self._order, window, kind)
                 self._text_at_open[self._order] = len(self._recorder_text())
+                if _lets_user_work(window, kind):
+                    self._baseline[self._order] = {key: _pixel_hash(imp)
+                                                   for key, imp in _open_images()}
                 self._order += 1
         for wid, (order, window, kind) in list(self._open.items()):
             if order not in self._answers and not window.isVisible():
                 answer = _read_answer(window, kind)
+                if _lets_user_work(window, kind):
+                    try:
+                        if order not in self._snaps:
+                            # closed without a click or key we saw: late, but better
+                            # than nothing
+                            self._take_snapshot(order)
+                        answer["state"] = self._snaps[order]
+                    except Exception as exc:   # the poll retries forever on a raise
+                        self.note = ((self.note + "; " if self.note else "")
+                                     + f"pause state not saved ({exc})")
                 # Recorder lines written while this dialog was open are the user's own
                 # work in Fiji before answering it (e.g. drawing the ROI a pause asks for)
                 macro = self._recorder_text()[self._text_at_open.get(order, 0):]
@@ -392,6 +724,7 @@ class Recording(_Watcher):
 
     def finish(self, succeeded: bool) -> None:
         self.stop()
+        self._stop_hook()
         self._stop_recorder()
         if not succeeded:
             shutil.rmtree(self._pending, ignore_errors=True)
@@ -423,8 +756,8 @@ class Recording(_Watcher):
         RoiManager = _j("ij.plugin.frame.RoiManager")
         manager = RoiManager.getInstance()
         if manager is not None and manager.getCount() > 0:
-            if manager.save(os.path.join(self._pending, "RoiSet.zip")):
-                self._state["roi_manager"] = "RoiSet.zip"
+            _save_manager(manager, os.path.join(self._pending, "RoiSet.zip"))
+            self._state["roi_manager"] = "RoiSet.zip"
         # the image the script found active is reopened last, so it is active again
         self._state["images"].sort(key=lambda entry: entry["active"])
 
@@ -526,9 +859,8 @@ class Playback(_Watcher):
                 WindowManager.setCurrentWindow(imp.getWindow())
             print(f"[replay] reopened '{entry['title']}'", flush=True)
         if self._state.get("roi_manager"):
-            manager = _j("ij.plugin.frame.RoiManager").getRoiManager()
-            manager.reset()
-            manager.open(os.path.join(self._dir, self._state["roi_manager"]))
+            _load_manager(_j("ij.plugin.frame.RoiManager").getRoiManager(),
+                          os.path.join(self._dir, self._state["roi_manager"]))
             print("[replay] restored the ROI Manager", flush=True)
         IJ.wait(200)       # let the windows settle before the script looks for them
 
@@ -562,7 +894,16 @@ class Playback(_Watcher):
                 continue
             with _CLAIMED_LOCK:
                 _CLAIMED.add(wid)
-            if _macro_commands(expected.get("macro", "")):
+            if expected.get("state"):
+                reason = _apply_snapshot(self._dir, expected["state"])
+                if reason:
+                    # leave the dialog open: the unattended monitor stops the step
+                    self.problem = self.problem or reason
+                    print(f"[replay] {reason}", flush=True)
+                    continue
+                print(f"[replay] put Fiji back as you left it during '{expected['title']}'",
+                      flush=True)
+            elif _macro_commands(expected.get("macro", "")):
                 # the user's own Fiji work during this pause, as the Recorder wrote it
                 print(f"[replay] repeating your Fiji steps during '{expected['title']}'",
                       flush=True)

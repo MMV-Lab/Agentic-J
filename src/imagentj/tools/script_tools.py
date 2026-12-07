@@ -380,24 +380,7 @@ def _read_window_text(window) -> str:
 _IGNORE_TITLES = {"ImageJ", "Fiji", "Log", "ROI Manager", "Results", ""}
 
 
-def _operating_mode_for(directory: str) -> str:
-    """``operating_mode`` from the ledger of the project a script belongs to.
-
-    Scripts are saved under ``<project_root>/scripts/{imagej,python}/``, so the
-    ledger sits two levels above `directory`. Returns "" when it cannot be read —
-    an unreadable ledger must not be able to claim a run is unattended.
-    """
-    if not directory:
-        return ""
-    try:
-        root = os.path.dirname(os.path.dirname(os.path.abspath(directory)))
-        with open(os.path.join(root, "state_ledger.json"), encoding="utf-8") as fh:
-            return str(json.load(fh).get("operating_mode") or "").strip().lower()
-    except (OSError, ValueError):
-        return ""
-
-
-def _is_unattended_mode(directory: str = "") -> bool:
+def _is_unattended_mode() -> bool:
     """Whether scripts are running without a human available to answer dialogs.
 
     Benchmark auto-pilot predates ``IMAGENTJ_UNATTENDED`` and does not set it, so
@@ -405,27 +388,20 @@ def _is_unattended_mode(directory: str = "") -> bool:
     unattended flag always wins; an explicit false flag only disables the generic
     unattended mode, not benchmark auto-pilot.
 
-    The ledger's ``operating_mode`` is consulted last, and it is the case that
-    matters in ordinary use: neither env var is set in a normal container, so this
-    returned False for every GUI-launched run — including ``operating_mode="script"``,
-    which is precisely the setting that says no human is driving. Both defences
-    hang off this one flag (the pre-flight scan in execute_script and
-    ``_WindowMonitor``'s fatal-modal detection), so with it False a script-mode run
-    neither rejected a prompting API up front nor stopped when the dialog appeared —
-    it sat on the modal until the hard timeout. `directory` is the script's folder;
-    callers that have it must pass it, or this degrades to the env-var-only answer.
+    Without either flag a person is assumed present: the app was started from its
+    chat window. The ledger's ``operating_mode`` is NOT consulted — "script" says how
+    the analysis is carried out, not whether anyone is at the keyboard, and treating
+    it as unattended rejected every script that asks the user to draw or choose
+    something. Pipeline replays and benchmarks set their own flags.
     """
     explicit = os.environ.get("IMAGENTJ_UNATTENDED", "").strip().lower()
     if explicit in {"1", "true", "yes", "on"}:
         return True
     if os.environ.get("BENCHMARK_MODE", "").strip().lower() == "true":
         # Inside a benchmark, BENCHMARK_INTERACTIVE is the "a human is watching"
-        # signal and outranks the ledger: operating_mode="script" describes how the
-        # analysis should be carried out, not whether anyone is at the keyboard.
+        # signal.
         return os.environ.get("BENCHMARK_INTERACTIVE", "").strip().lower() != "true"
-    if explicit in {"0", "false", "no", "off"}:
-        return False
-    return _operating_mode_for(directory) == "script"
+    return False
 
 
 def _is_dialog_window(window) -> bool:
@@ -1027,9 +1003,8 @@ def run_groovy_script(script: str, ij, purpose: str = "", live_sink=None,
     Thin wrapper over _run_groovy_script so the @ThreadInterrupt prefix's line
     shift is corrected at exactly one place, on every return path.
 
-    `unattended` is threaded from execute_script, which is the only caller that
-    knows the project and can therefore read its `operating_mode`. None means
-    "decide from the environment alone" — see _is_unattended_mode.
+    `unattended` is threaded from execute_script so one decision serves the whole
+    run. None means "decide here" — see _is_unattended_mode.
 
     `record_dir` saves what the user supplies during the run (dialog answers, the
     open images the script reads) for a pipeline to replay; `replay_dir` plays such
@@ -2241,10 +2216,9 @@ def execute_script(directory: str, filename: str) -> str:
         if waiting:
             return waiting
 
-    # Resolved once, from the project this script belongs to, and reused for both
-    # defences: the source scan below and _WindowMonitor's fatal-modal detection.
-    # execute_script is the only place that knows `directory`, hence the plumbing.
-    unattended = _is_unattended_mode(directory)
+    # Resolved once and reused for both defences: the source scan below and
+    # _WindowMonitor's fatal-modal detection.
+    unattended = _is_unattended_mode()
 
     if filename.endswith('.groovy'):
         preflight_error = (_check_cellpose_model_name(code_content)

@@ -1086,7 +1086,10 @@ class ImageJAgentGUI(QWidget):
         lines = ([manifest["summary"], ""] if manifest.get("summary") else []) + ["Steps, in order:"]
         for number, step in enumerate(manifest["steps"], 1):
             where = "Fiji" if step["script"].endswith(".groovy") else "Python"
-            lines.append(f"  {number}. {step.get('does') or step['name']}  [{where}]"
+            # manifests from before the flag: a replay record or the old "human" mode
+            human = step.get("human_input", bool(step.get("replay"))) or step.get("mode") == "human"
+            lines.append(f"  {number}. {'[HUMAN STEP] ' if human else ''}"
+                         f"{step.get('does') or step['name']}  [{where}]"
                          f"{reused if step.get('mode') in ('frozen', 'human') else ''}")
             # what the user supplied when the agent ran it, played back in this run
             lines += [f"       – {line}" for line in step.get("replay_summary") or []]
@@ -1103,6 +1106,35 @@ class ImageJAgentGUI(QWidget):
             lines += ["", "WARNING: this pipeline was never test-run successfully; it may "
                           "stop part-way or be incomplete."]
         return "\n".join(lines), "\n".join(outputs)
+
+    @staticmethod
+    def _pipeline_export_message(manifest: dict, project: str) -> tuple:
+        """(role, text) of the bubble posted when the agent has exported a pipeline:
+        the steps in plain words and, separately, where a person's input is part of it."""
+        steps = manifest.get("steps", [])
+        lines = [f"**Pipeline saved** for `{os.path.basename(project.rstrip('/'))}` — "
+                 f"{len(steps)} step{'s' if len(steps) != 1 else ''}.", ""]
+        human = []
+        for number, step in enumerate(steps, 1):
+            is_human = (step.get("human_input", bool(step.get("replay")))
+                        or step.get("mode") == "human")
+            reused = step.get("mode") in ("frozen", "human")
+            lines.append(f"{number}. {'**[HUMAN STEP]** ' if is_human else ''}"
+                         f"{step.get('does') or step['name']}"
+                         + (" *(reused from the original run, not repeated)*" if reused else ""))
+            if is_human:
+                human.append((number, reused, step.get("replay_summary") or []))
+        lines.append("")
+        if human:
+            lines.append("**Your input in this pipeline:**")
+            for number, reused, details in human:
+                lines.append(f"- Step {number}: " + ("its saved result is reused" if reused
+                                                     else "replayed as you gave it"))
+                lines += [f"  - {detail}" for detail in details]
+        else:
+            lines.append("No step needed your input.")
+        lines += ["", "Press **Run Pipeline** to repeat it on the original data without the agent."]
+        return "pipeline", "\n".join(lines)
 
     @staticmethod
     def _pipeline_finish_message(code: int, headlines: list, manifest: dict, out: str,
@@ -1225,6 +1257,21 @@ class ImageJAgentGUI(QWidget):
             f"exported pipeline (Run Pipeline button; outputs go to {out}). Until it ends, "
             "Fiji scripts and export_pipeline will not start; answering questions and "
             "Python scripts are fine. A note arrives here when it ends."))
+
+    def _announce_pipeline_export(self, project: str, tool_result: str):
+        """Show the user what was just exported, without relying on the agent to say it."""
+        path = os.path.join(project or "", "pipeline.json")
+        try:
+            # a refused export leaves an older manifest in place: only a fresh one counts
+            first_line = (tool_result.strip().splitlines() or [""])[0]
+            if "ERROR" in first_line or time.time() - os.path.getmtime(path) > 300:
+                return
+            with open(path, encoding="utf-8") as handle:
+                manifest = json.load(handle)
+            self._current_ai_bubble = None       # the agent's next text starts its own bubble
+            self.chat_scroll.add_message(*self._pipeline_export_message(manifest, project))
+        except Exception:
+            log.exception("could not show the exported pipeline in the chat")
 
     def _note_to_agent(self, thread_id: str, note: str):
         """Put `note` in the chat's history without spending a turn: the agent reads it
@@ -1805,6 +1852,7 @@ class ImageJAgentGUI(QWidget):
                     self._tracker_cb.notify_workspace_created(str(content))
                 if name == "export_pipeline":
                     self._set_pipeline_project(self._pipeline_project)
+                    self._announce_pipeline_export(self._pipeline_project, str(content))
     
                 # Always stop the heartbeat when any tool (subagent or not) finishes
                 if name in _SUBAGENT_TOOLS:

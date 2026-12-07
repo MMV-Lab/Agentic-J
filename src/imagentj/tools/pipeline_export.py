@@ -36,6 +36,17 @@ def _interactive_reason(code: str, groovy: bool) -> Optional[str]:
     return detached.interactive_reason(code) or detached.never_detach(code)
 
 
+def _human_input(root: str, full: str, code: str, groovy: bool, replay) -> bool:
+    """A person's input belongs to this step, whether the run replays it or (a frozen
+    step) only reuses what it left behind."""
+    if replay or _interactive_reason(code, groovy):
+        return True
+    record = (dialog_replay.load_record(dialog_replay.record_dir_for(root, full))
+              if groovy else None)
+    return bool(record and (record["state"].get("images") or any(
+        answer.get("kind") != "MessageDialog" for answer in record["answers"])))
+
+
 def _replay_record(root: str, full: str, code: str, label: str) -> tuple[Optional[str], list, str]:
     """(record folder relative to the project, its plain description, problem) for a
     Groovy step that needs a person: dialogs to answer, or an image the user had open."""
@@ -109,6 +120,11 @@ def _build_manifest(project_root: str, steps: list, summary: str = "") -> tuple[
                     f"reused (e.g. it only produced a trained model or an annotation), and "
                     f"list its outputs in `produces`.")
         if mode != "auto":
+            # reused, not replayed: still say what the person did in the original run
+            record = (dialog_replay.load_record(dialog_replay.record_dir_for(root, full))
+                      if groovy else None)
+            if record:
+                replay_summary = dialog_replay.describe_handwork(record)
             if not produces:
                 problems.append(f"{label}: mode='{mode}' needs `produces` (the files/folders "
                                 f"it left behind that later steps read)")
@@ -119,7 +135,10 @@ def _build_manifest(project_root: str, steps: list, summary: str = "") -> tuple[
                           "does": str(step.get("does") or ""),
                           "script": os.path.relpath(full, root), "interpreter": interpreter,
                           "preamble": "" if groovy else preamble, "cwd": cwd,
-                          "mode": mode, "produces": produces, "replay": replay,
+                          "mode": mode, "produces": produces,
+                          # explicit flag: a person's input belongs to this step
+                          "human_input": _human_input(root, full, code, groovy, replay),
+                          "replay": replay,
                           "replay_summary": replay_summary})
 
     if not steps:
