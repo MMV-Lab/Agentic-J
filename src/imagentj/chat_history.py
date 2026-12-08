@@ -79,6 +79,16 @@ class ChatHistoryManager:
         self._index[thread_id]["last_updated"] = datetime.now().isoformat()
         self._save_index()
 
+    def get_setting(self, thread_id: str, key: str, default=None):
+        """A per-chat option stored with the chat (e.g. a setting fixed for it)."""
+        return self._index.get(thread_id, {}).get(key, default)
+
+    def set_setting(self, thread_id: str, key: str, value) -> None:
+        if thread_id not in self._index:
+            return
+        self._index[thread_id][key] = value
+        self._save_index()
+
     def touch_thread(self, thread_id: str):
         """Bump last_updated so the thread floats to the top of the list."""
         if thread_id not in self._index:

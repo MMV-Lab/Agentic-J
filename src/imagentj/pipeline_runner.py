@@ -17,6 +17,8 @@ pipeline.json is written by the `export_pipeline` tool. Each step has a mode:
           that fed it, a one-off parameter sweep). With --out they are copied to
           the new folder.
 
+The project's input copies (raw_images/) are copied into every new run folder.
+
 Nobody is at the keyboard during a run: a dialog that is not in a step's record
 stops that step instead of waiting.
 
@@ -38,6 +40,7 @@ import sys
 import time
 
 MANIFEST = "pipeline.json"
+INPUTS = "raw_images"          # the project's copies of the input images (setup_analysis_workspace)
 REPORT_BEGIN = "===IMAGENTJ_GROOVY_REPORT_BEGIN==="   # mirrors groovy_worker.py
 REPORT_END = "===IMAGENTJ_GROOVY_REPORT_END==="
 SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -188,6 +191,11 @@ def run(project_dir: str, out: str = "", in_place: bool = False) -> int:
             subdirs[:] = [d for d in subdirs if d not in ("scripts", "logs", "archive", "pipeline_runs", "pipeline_replay")
                           and os.path.join(folder, d) != out]
             os.makedirs(os.path.join(out, os.path.relpath(folder, project_dir)), exist_ok=True)
+        # scripts read the input copies at project paths that now point into `out`; they
+        # are inputs, not results, so every run starts with them (no step has to carry them)
+        inputs = os.path.join(project_dir, INPUTS)
+        if os.path.isdir(inputs):
+            shutil.copytree(inputs, os.path.join(out, INPUTS), dirs_exist_ok=True)
 
     if not manifest.get("verified"):
         log("NOTE: this pipeline was exported without a replay check.")

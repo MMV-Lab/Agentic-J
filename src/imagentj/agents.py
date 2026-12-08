@@ -55,7 +55,8 @@ from .tools import (
     check_plugin_installed, mkdir_copy, save_script, edit_script, copy_file, execute_script,
     get_script_info, load_script, get_script_history,
     setup_analysis_workspace, save_markdown,
-    VisionOptionMiddleware,
+    VisionOptionMiddleware, OptionNoteMiddleware,
+    AUTO_PIPELINE_ON, AUTO_PIPELINE_OFF, ENGAGEMENT_ON, ENGAGEMENT_OFF,
     NapariComputeGuardMiddleware,
     NarrationReminderMiddleware, PhaseGuardMiddleware, ToolOutputLimitMiddleware,
     BioRefusalRetryMiddleware, InterjectMiddleware,
@@ -72,6 +73,7 @@ from .tools import (
     list_practicals, reveal_solution, update_course_progress, set_course_plan, set_mode,
     ModeMiddleware, ModeSpec,
 )
+from .tools.script_tools import _is_unattended_mode
 from .tools.learned_memory import (
     register_pending_lesson, core_pitfalls, core_recipes, recall,
     library_add_pitfall, library_add_recipe, library_remove, library_set_core,
@@ -1163,6 +1165,16 @@ def set_qa_enabled(enabled: bool) -> None:
     _qa_enabled = enabled
 
 
+# GUI "Automatic pipeline compilation": whether the agent exports the pipeline on its
+# own when an analysis is done (PipelineOptionMiddleware), or only when asked.
+_auto_pipeline: bool = True
+
+
+def set_auto_pipeline(enabled: bool) -> None:
+    global _auto_pipeline
+    _auto_pipeline = enabled
+
+
 @tool
 def qa_reporter(project_root: str, user_request: str = "", deliverable_dir: str = "") -> QAHandoff:
     """
@@ -1514,7 +1526,7 @@ def init_agent():
         save_script, load_script, get_script_history, smart_file_reader, inspect_folder_tree,
         extract_image_metadata, setup_analysis_workspace, inspect_all_ui_windows,
         show_in_imagej_gui, close_imagej_windows, rag_retrieve_docs, mkdir_copy,
-        check_environment, set_mode,
+        check_environment, set_mode, export_pipeline,
     ]
     education_tools = tutor_tools + [set_mode] + demo_tools
 
@@ -1593,6 +1605,11 @@ def init_agent():
             enabled_prompt=vision_prompt,
             disabled_prompt=no_vision_prompt,
         ),
+        # Inside ModeMiddleware: they check the mode's narrowed tools for their tool.
+        OptionNoteMiddleware("export_pipeline", lambda: _auto_pipeline,
+                             AUTO_PIPELINE_ON, AUTO_PIPELINE_OFF),
+        OptionNoteMiddleware("execute_script", lambda: not _is_unattended_mode(),
+                             ENGAGEMENT_ON, ENGAGEMENT_OFF),
         # Last line before a provider biological-risk refusal unwinds the whole
         # supervisor loop. create_deep_agent inserts user middleware after its
         # own Skills/Filesystem/SubAgent stack, so this sees their injected

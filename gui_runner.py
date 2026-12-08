@@ -19,7 +19,8 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import QObject, Signal, Slot, QThread, Qt, QSize, QEvent, QTimer
 from queue import Queue
 
-from imagentj.agents import init_agent, set_qa_enabled
+from imagentj.agents import init_agent, set_auto_pipeline, set_qa_enabled
+from imagentj.tools.script_tools import _is_unattended_mode
 from imagentj.imagej_context import get_ij
 from imagentj.chat_history import ChatHistoryManager
 import imagentj.stop_signal as stop_signal
@@ -76,6 +77,50 @@ def _extract_text(content) -> str:
     return ""
 
 
+# Tool calls that mean a chat's planning has begun (advanced: the Phase 2 instructions
+# are opened; quick: the first plugin choice or script). From then on the scripts are
+# designed around "Engagement during scripts", so the chat keeps the setting it had.
+_PLANNING_TOOLS = {"plugin_manager", "imagej_coder", "python_data_analyst", "execute_script"}
+
+
+def _starts_planning(name: str, args) -> bool:
+    return name in _PLANNING_TOOLS or (
+        name == "smart_file_reader" and "phase_2_planning" in str(args))
+
+
+_DETACHED_DONE = re.compile(r'\[DETACHED RUN FINISHED\] (.+?) — took (.+?)\.\n')
+_PIPELINE_NOTE = "[Automatic note — no reply needed] "
+_USER_NOTE = re.compile(r'\[NOTE FROM THE USER, sent while you were working[^\]]*\]\n')
+_ATTACHED = "\n\n[SYSTEM: The user has attached the following files/folders]:\n"
+
+
+def _history_bubbles(content: str) -> list:
+    """The (role, text) bubbles a stored human message is shown as when a chat is
+    reopened: what the live chat showed, not the text the agent was handed. Results of
+    background runs and the app's own notes are messages to the agent too, but the
+    user saw only a one-line status for them."""
+    done = _DETACHED_DONE.match(content)
+    if done:
+        return [('system', f"Process “{done.group(1)}” finished (took {done.group(2)}).")]
+    if content.startswith(_PIPELINE_NOTE):
+        if "started a re-run" in content:
+            return [('system', "Pipeline run started.")]
+        outcome = re.search(r'original data\) (.+?)(?: Fiji scripts|$)', content, re.S)
+        said = outcome.group(1) if outcome else "ended."
+        # the capitals are emphasis for the agent
+        said = said.replace("was STOPPED", "was stopped", 1).replace("FAILED:", "failed:", 1)
+        return [('system', "Pipeline run " + said)]
+    note = _USER_NOTE.match(content)
+    if note:
+        return [('user', content[note.end():])]
+    text, _, files = content.partition(_ATTACHED)
+    if not files:
+        return [('user', content)]
+    names = ", ".join(os.path.basename(line[2:]) for line in files.splitlines()
+                      if line.startswith("- "))
+    return [('user', text or '[Attached Files]'), ('system', f"Sent with: {names}")]
+
+
 def _md_to_html(text: str) -> str:
     """Convert plain/markdown text to HTML suitable for a QLabel."""
     escaped = html_module.escape(text)
@@ -85,7 +130,10 @@ def _md_to_html(text: str) -> str:
     in_code = False
     code_lines: list[str] = []
 
-    for line in lines:
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        i += 1
         if line.startswith('```'):
             if not in_code:
                 in_code = True
@@ -104,6 +152,16 @@ def _md_to_html(text: str) -> str:
             code_lines.append(line)
             continue
 
+        # Table: a |-row followed by its |---|---:| separator row
+        if line.lstrip().startswith('|') and i < len(lines) and _TABLE_RULE.match(lines[i]):
+            rows, rule = [line], lines[i]
+            i += 1
+            while i < len(lines) and lines[i].lstrip().startswith('|'):
+                rows.append(lines[i])
+                i += 1
+            result.append(_md_table(rows, rule))
+            continue
+
         # Headings → bold (same size as body text)
         if line.startswith('### '):
             result.append(f'<b>{line[4:]}</b>')
@@ -118,19 +176,83 @@ def _md_to_html(text: str) -> str:
         if re.fullmatch(r'[-*_]{3,}', line.strip()):
             continue
 
-        # Inline code
-        line = re.sub(
-            r'`([^`]+)`',
-            r'<code style="background:rgba(0,0,0,0.12); padding:1px 4px; '
-            r'border-radius:3px; font-family:monospace;">\1</code>',
-            line,
-        )
-        line = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', line)
-        line = re.sub(r'\*(.+?)\*', r'<i>\1</i>', line)
+        # List items → bullet (before emphasis, or "* item" turns italic)
+        bullet = re.match(r'( *)[-*] (.*)', line)
+        if bullet:
+            line = '&nbsp;' * len(bullet.group(1)) + '• ' + bullet.group(2)
 
-        result.append(line)
+        result.append(_md_inline(line))
 
-    return '<br>'.join(result)
+    # Qt starts a table on a line of its own: the break before it would add an empty
+    # line (the one after it is absorbed), so blank lines in the text space it evenly
+    return '<br>'.join(result).replace('<br><table', '<table')
+
+
+def _md_inline(line: str) -> str:
+    """Code spans, links, bold and italic within one line."""
+    # Inline code is set aside first: `*.tif` must not start an italic span
+    spans: list[str] = []
+
+    def _keep(html: str) -> str:
+        spans.append(html)
+        return f'\x00{len(spans) - 1}\x00'
+
+    line = re.sub(r'sandbox:(?=/)', '', line)
+    line = re.sub(r'`([^`]+)`', lambda m: _keep(_code_span(m.group(1))), line)
+    line = _LINK.sub(lambda m: _md_link(m, _keep), line)
+    line = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', line)
+    line = re.sub(r'\*(.+?)\*', r'<i>\1</i>', line)
+    while '\x00' in line:                          # a kept link may hold a kept code span
+        line = re.sub(r'\x00(\d+)\x00', lambda m: spans[int(m.group(1))], line)
+    return line
+
+
+_TABLE_RULE = re.compile(r'^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$')
+
+
+def _table_cells(row: str) -> list:
+    row = row.strip().removeprefix('|').removesuffix('|')
+    return [cell.strip().replace('\\|', '|') for cell in re.split(r'(?<!\\)\|', row)]
+
+
+def _md_table(rows: list, rule: str) -> str:
+    """A markdown table (header row, then body rows) as a Qt rich-text table, with the
+    column alignment the |:---|---:| rule asks for."""
+    aligns = ['center' if c.startswith(':') and c.endswith(':') else
+              'right' if c.endswith(':') else 'left'
+              for c in _table_cells(rule)]
+    header, body = rows[0], rows[1:]
+    width = len(_table_cells(header))
+
+    def _row(cells, tag, shade):
+        cells = (cells + [''] * width)[:width]
+        bg = f' bgcolor="{shade}"' if shade else ''
+        return f'<tr{bg}>' + ''.join(
+            f'<{tag} align="{aligns[n] if n < len(aligns) else "left"}">{_md_inline(c)}</{tag}>'
+            for n, c in enumerate(cells)) + '</tr>'
+
+    html = [_row(_table_cells(header), 'th', '#d5dbdb')]
+    html += [_row(_table_cells(r), 'td', '#f8f9f9' if n % 2 else '') for n, r in enumerate(body)]
+    return ('<table cellspacing="0" cellpadding="4" style="margin:4px 0;">'
+            + ''.join(html) + '</table>')
+
+
+_LINK = re.compile(r'\[([^\]\n]+)\]\(([^)\s]+)\)')
+
+
+def _code_span(text: str) -> str:
+    return ('<code style="background:rgba(0,0,0,0.12); padding:1px 4px; '
+            f'border-radius:3px; font-family:monospace;">{text}</code>')
+
+
+def _md_link(match, keep) -> str:
+    """A markdown link: a web address stays clickable; a file (models write these as
+    "sandbox:/app/..." links) shows its path, since a click has nothing to open it with."""
+    label, target = match.group(1), match.group(2)
+    if re.match(r'https?://', target):
+        return keep(f'<a href="{target}">{label}</a>')
+    path = re.sub(r'^(sandbox:|file://)', '', target)
+    return f'{label} ' + keep(_code_span(path))
 
 
 # ---------------------------------------------------------------------------
@@ -381,6 +503,8 @@ class MetricsPanelWidget(QWidget):
 
     qa_toggled = Signal(bool)
     vision_toggled = Signal(bool)
+    pipeline_toggled = Signal(bool)
+    engagement_toggled = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -496,6 +620,40 @@ class MetricsPanelWidget(QWidget):
         vision_desc.setWordWrap(True)
         vision_desc.setStyleSheet("color:#555; font-size:10px; padding-left:18px;")
         agent_layout.addWidget(vision_desc)
+
+        self._pipeline_checkbox = QCheckBox("Automatic pipeline compilation")
+        self._pipeline_checkbox.setChecked(True)
+        self._pipeline_checkbox.stateChanged.connect(
+            lambda _: self.pipeline_toggled.emit(self._pipeline_checkbox.isChecked())
+        )
+        agent_layout.addWidget(self._pipeline_checkbox)
+
+        pipeline_desc = QLabel(
+            "Saves the finished analysis as a one-click pipeline for "
+            "<i>Run Pipeline</i>, test-running it once.<br>"
+            "<span style='color:#c0392b;'>Heavier pipelines take more time — the "
+            "test run repeats every step.</span>"
+        )
+        pipeline_desc.setTextFormat(Qt.RichText)
+        pipeline_desc.setWordWrap(True)
+        pipeline_desc.setStyleSheet("color:#555; font-size:10px; padding-left:18px;")
+        agent_layout.addWidget(pipeline_desc)
+
+        self._engagement_checkbox = QCheckBox("Engagement during script mode")
+        self._engagement_checkbox.setChecked(not _is_unattended_mode())
+        self._engagement_checkbox.stateChanged.connect(
+            lambda _: self.engagement_toggled.emit(self._engagement_checkbox.isChecked())
+        )
+        agent_layout.addWidget(self._engagement_checkbox)
+
+        engagement_desc = QLabel(
+            "Fiji scripts may ask you in a dialog, e.g. to choose a setting or draw a "
+            "region. <span style='color:#c0392b;'>Turn off when you are away </span>"
+        )
+        engagement_desc.setTextFormat(Qt.RichText)
+        engagement_desc.setWordWrap(True)
+        engagement_desc.setStyleSheet("color:#555; font-size:10px; padding-left:18px;")
+        agent_layout.addWidget(engagement_desc)
         root.addWidget(agent_box)
 
         root.addStretch()
@@ -827,6 +985,7 @@ class ImageJAgentGUI(QWidget):
         self.resize(1100, 680)
         self.setAcceptDrops(True)
         self.attached_files: list[str] = []
+        self._engagement_locked = False      # fixed for this chat once planning began
 
         self.history_manager = ChatHistoryManager()
 
@@ -904,6 +1063,8 @@ class ImageJAgentGUI(QWidget):
         self.metrics_panel._btn_pipeline.clicked.connect(self._run_pipeline)
         self.metrics_panel.qa_toggled.connect(self._on_qa_toggled)
         self.metrics_panel.vision_toggled.connect(self._on_vision_toggled)
+        self.metrics_panel.pipeline_toggled.connect(self._on_pipeline_toggled)
+        self.metrics_panel.engagement_toggled.connect(self._on_engagement_toggled)
 
         splitter.addWidget(self.history_panel)
         splitter.addWidget(chat_widget)
@@ -990,6 +1151,8 @@ class ImageJAgentGUI(QWidget):
         self.chat_scroll.add_message('ai', intro_message)
         self._set_vision_checkbox(False)
         self._set_pipeline_project("")
+        self._engagement_locked = False
+        self._sync_controls()
 
         self.history_panel.populate(self.history_manager.list_threads())
         self.history_panel.set_active(thread_id)
@@ -1020,7 +1183,8 @@ class ImageJAgentGUI(QWidget):
                 tool_calls = getattr(msg, 'tool_calls', None) or []
 
                 if msg_type == 'human' and content:
-                    self.chat_scroll.add_message('user', content, auto_scroll=False)
+                    for role, text in _history_bubbles(content):
+                        self.chat_scroll.add_message(role, text, auto_scroll=False)
                 elif msg_type == 'ai' and content and not tool_calls:
                     self.chat_scroll.add_message('ai', content, auto_scroll=False)
 
@@ -1031,6 +1195,16 @@ class ImageJAgentGUI(QWidget):
                     for tc in (getattr(msg, "tool_calls", None) or [])
                     if isinstance(tc, dict) and tc.get("name") == "export_pipeline"]
         self._set_pipeline_project(exported[-1] if exported else "")
+
+        # chats from before the option count as engaged, which is how they ran
+        self._engagement_locked = any(
+            _starts_planning(tc.get("name", ""), tc.get("args", {}))
+            for msg in messages for tc in (getattr(msg, "tool_calls", None) or [])
+            if isinstance(tc, dict))
+        if self._engagement_locked:
+            self._apply_engagement(
+                self.history_manager.get_setting(thread_id, "engagement", True))
+        self._sync_controls()
 
         self.history_panel.set_active(thread_id)
 
@@ -1080,15 +1254,23 @@ class ImageJAgentGUI(QWidget):
             if ready else "Available once the agent has exported a pipeline in this chat")
 
     @staticmethod
+    def _input_tag(step: dict) -> str:
+        """How a step involves the user: a reused result of their handwork is a human step;
+        a step that replays what they answered runs on its own but carries their input."""
+        # manifests from before the flag: a replay record or the old "human" mode
+        if not (step.get("human_input", bool(step.get("replay"))) or step.get("mode") == "human"):
+            return ""
+        return "[HUMAN STEP]" if step.get("mode") in ("frozen", "human") else "[USES YOUR ANSWERS]"
+
+    @staticmethod
     def _pipeline_overview(manifest: dict, out: str) -> tuple:
         """(summary, full output list) shown before a run."""
         reused = " — reused from the original run, not repeated"
         lines = ([manifest["summary"], ""] if manifest.get("summary") else []) + ["Steps, in order:"]
         for number, step in enumerate(manifest["steps"], 1):
             where = "Fiji" if step["script"].endswith(".groovy") else "Python"
-            # manifests from before the flag: a replay record or the old "human" mode
-            human = step.get("human_input", bool(step.get("replay"))) or step.get("mode") == "human"
-            lines.append(f"  {number}. {'[HUMAN STEP] ' if human else ''}"
+            tag = ImageJAgentGUI._input_tag(step)
+            lines.append(f"  {number}. {tag + ' ' if tag else ''}"
                          f"{step.get('does') or step['name']}  [{where}]"
                          f"{reused if step.get('mode') in ('frozen', 'human') else ''}")
             # what the user supplied when the agent ran it, played back in this run
@@ -1116,13 +1298,12 @@ class ImageJAgentGUI(QWidget):
                  f"{len(steps)} step{'s' if len(steps) != 1 else ''}.", ""]
         human = []
         for number, step in enumerate(steps, 1):
-            is_human = (step.get("human_input", bool(step.get("replay")))
-                        or step.get("mode") == "human")
+            tag = ImageJAgentGUI._input_tag(step)
             reused = step.get("mode") in ("frozen", "human")
-            lines.append(f"{number}. {'**[HUMAN STEP]** ' if is_human else ''}"
+            lines.append(f"{number}. {f'**{tag}** ' if tag else ''}"
                          f"{step.get('does') or step['name']}"
                          + (" *(reused from the original run, not repeated)*" if reused else ""))
-            if is_human:
+            if tag:
                 human.append((number, reused, step.get("replay_summary") or []))
         lines.append("")
         if human:
@@ -1141,7 +1322,6 @@ class ImageJAgentGUI(QWidget):
                                  stopped: bool = False) -> tuple:
         """(role, text) of the bubble that closes a run. The step headlines above it are
         grey system lines, easy to miss; this is the part the user actually reads."""
-        steps = manifest.get("steps", [])
         if stopped:
             step = next((h.split(":", 1)[0] for h in reversed(headlines) if h.startswith("[")), "")
             text = ("**Pipeline stopped** — you ended the run with Stop"
@@ -1157,11 +1337,7 @@ class ImageJAgentGUI(QWidget):
                 text += f"\n\nLog: `{log_line.split('Log:', 1)[-1].strip()}`"
             return "error", text
 
-        reused = sum("skipped" in h for h in headlines)
-        text = f"**Pipeline finished** — {len(steps) - reused} of {len(steps)} steps ran."
-        if reused:
-            text += (f" {reused} step{'s' if reused > 1 else ''} reused saved results instead of "
-                     "running again (frozen or manual steps).")
+        text = "**Pipeline finished.**"
         made = [rel for rel in manifest.get("outputs") or []
                 if os.path.exists(os.path.join(out, rel))]
         if made:
@@ -1440,6 +1616,17 @@ class ImageJAgentGUI(QWidget):
         # its result into the wrong conversation.
         self.history_panel.setEnabled(not running)
 
+        # Agent Options hold still while anything runs, so one task sees one setting
+        # throughout; a change applies from the next message.
+        panel = self.metrics_panel
+        for box in (panel._qa_checkbox, panel._vision_checkbox, panel._pipeline_checkbox):
+            box.setEnabled(not running)
+        locked = getattr(self, "_engagement_locked", False)
+        panel._engagement_checkbox.setEnabled(not running and not locked)
+        panel._engagement_checkbox.setToolTip(
+            "Fixed for this chat since planning began — start a new chat to change it."
+            if locked else "Can be changed until the agent starts planning in this chat.")
+
     def set_ui_busy(self, busy: bool):
         self._busy = busy
         self.stop_button.setEnabled(busy)
@@ -1506,6 +1693,37 @@ class ImageJAgentGUI(QWidget):
             self._set_vision_checkbox(not enabled)
             log.exception(f"Failed to update Vision Judge setting: {exc}")
             self.set_status("Could not update Vision Judge setting for this chat.")
+
+    def _on_pipeline_toggled(self, enabled: bool):
+        # Read on every model call, so it may change mid-run: it applies from the next step.
+        set_auto_pipeline(enabled)
+        self.set_status("Automatic pipeline compilation " + ("on." if enabled else
+                        "off."))
+
+    def _on_engagement_toggled(self, enabled: bool):
+        self._apply_engagement(enabled)
+        self.set_status("Engagement during script mode " + ("on — scripts may ask your input in "
+                        "dialogs." if enabled else "off — scripts run without asking you."))
+
+    def _apply_engagement(self, enabled: bool):
+        # The one switch every run reads (_is_unattended_mode): the preflight that
+        # refuses dialog scripts, the monitor that stops a run on an open dialog, and
+        # the batch worker, which inherits it.
+        os.environ["IMAGENTJ_UNATTENDED"] = "0" if enabled else "1"
+        box = self.metrics_panel._engagement_checkbox
+        box.blockSignals(True)
+        box.setChecked(enabled)
+        box.blockSignals(False)
+
+    def _lock_engagement(self):
+        """Planning has begun: keep this chat's engagement setting for the rest of it."""
+        if self._engagement_locked:
+            return
+        self._engagement_locked = True
+        self.history_manager.set_setting(
+            self.current_thread_id, "engagement",
+            self.metrics_panel._engagement_checkbox.isChecked())
+        self._sync_controls()
 
     def _set_vision_checkbox(self, enabled: bool):
         checkbox = self.metrics_panel._vision_checkbox
@@ -1825,6 +2043,9 @@ class ImageJAgentGUI(QWidget):
                     for tc in tool_calls:
                         name = tc.get("name", "") if isinstance(tc, dict) else getattr(tc, "name", "")
                         args = tc.get("args", {}) if isinstance(tc, dict) else getattr(tc, "args", {})
+
+                        if _starts_planning(name, args):
+                            self._lock_engagement()
 
                         # routing announcement for deepagents "task" tool
                         if name == "export_pipeline":

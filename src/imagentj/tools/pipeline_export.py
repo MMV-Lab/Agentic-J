@@ -19,7 +19,7 @@ from typing import Optional
 from langchain_core.tools import tool
 
 from imagentj import detached, dialog_replay
-from imagentj.pipeline_runner import MANIFEST, PROGRESS, SRC_DIR
+from imagentj.pipeline_runner import INPUTS, MANIFEST, PROGRESS, SRC_DIR
 from .analyst_tools import (MAIN_ENV_IMPORTS, MAIN_ENV_STYLE, _DEFAULT_ENV,
                             _parse_env_header, _resolve_interpreter)
 from .script_tools import _batch_env, _check_unattended_dialog_usage
@@ -75,7 +75,7 @@ def _replay_record(root: str, full: str, code: str, label: str) -> tuple[Optiona
 def _build_manifest(project_root: str, steps: list, summary: str = "") -> tuple[dict, str]:
     """Validate the steps. Returns (manifest, error)."""
     root = os.path.abspath(project_root)
-    out_steps, problems = [], []
+    out_steps, problems, reused = [], [], []
     for index, step in enumerate(steps, 1):
         script = str(step.get("script", ""))
         full = script if os.path.isabs(script) else os.path.join(root, script)
@@ -119,7 +119,14 @@ def _build_manifest(project_root: str, steps: list, summary: str = "") -> tuple[
                     f"{label}: needs a person ({reason}). Set mode='frozen' if its result is "
                     f"reused (e.g. it only produced a trained model or an annotation), and "
                     f"list its outputs in `produces`.")
+        if mode != "auto" and produces and all(
+                os.path.normpath(rel).split(os.sep)[0] == INPUTS for rel in produces):
+            problems.append(f"{label}: lists only files in {INPUTS}/ — the project's input "
+                            f"copies go into every run on their own, so no step is needed "
+                            f"for them; leave it out")
+            continue
         if mode != "auto":
+            reused.append((label, os.path.relpath(full, root)))
             # reused, not replayed: still say what the person did in the original run
             record = (dialog_replay.load_record(dialog_replay.record_dir_for(root, full))
                       if groovy else None)
@@ -141,6 +148,13 @@ def _build_manifest(project_root: str, steps: list, summary: str = "") -> tuple[
                           "replay": replay,
                           "replay_summary": replay_summary})
 
+    rerun = {step["script"] for step in out_steps if step["mode"] == "auto"}
+    for label, script in reused:
+        if script in rerun:
+            problems.append(f"{label}: mode='frozen' names a script another step runs anyway. "
+                            f"A frozen step is a script whose saved result is reused instead "
+                            f"of running it; name the script that made its `produces`, or "
+                            f"leave the step out")
     if not steps:
         problems.append("no steps given")
     manifest = {"version": 1, "summary": summary, "project_root": root,
@@ -183,7 +197,7 @@ def _replay(root: str, manifest: dict) -> str:
                 f"Usual causes: a step reads a file made by a script that is not in `steps`, "
                 f"or steps are in the wrong order. Fix the step list and call export_pipeline again.")
 
-    produced = {f for f in _all_files(replay) if not f.startswith("logs" + os.sep)}
+    produced = {f for f in _all_files(replay) if f.split(os.sep)[0] not in ("logs", INPUTS)}
     carried = set()                                  # copied in, not regenerated
     for step in manifest["steps"]:
         for rel in step["produces"] if step["mode"] != "auto" else []:
@@ -253,7 +267,9 @@ def export_pipeline(project_root: str, steps: list[dict], verify: bool = True,
               produces: for frozen — files/folders the step left that later steps read.
               cwd:      only for a Python script that writes to RELATIVE paths — the
                         output_directory it was run with. Default: the project root.
-            Approval gates are not steps; do not list them.
+            Approval gates are not steps; do not list them. Neither is getting the
+            input images into place: the project's raw_images/ goes into every run
+            on its own.
         summary: One or two plain sentences on what the whole pipeline does and what
             result it gives; the user reads it before starting a run.
         verify: Keep True. Replays the pipeline into a scratch folder to prove it runs
@@ -265,9 +281,11 @@ def export_pipeline(project_root: str, steps: list[dict], verify: bool = True,
     waiting = busy_message("Exporting the pipeline")
     if waiting:
         return waiting
-    if not os.path.isfile(_ledger_path(project_root)):
-        return (f"SUMMARY: ERROR — no state_ledger.json in {project_root}; pass the project's "
-                f"own root folder\nSTATUS: ERROR")
+    # a full-pipeline project has a ledger; a quick-mode one only the workspace folders
+    if not (os.path.isfile(_ledger_path(project_root))
+            or os.path.isdir(os.path.join(project_root, "scripts"))):
+        return (f"SUMMARY: ERROR — {project_root} is not a project folder (no state_ledger.json "
+                f"or scripts/); pass the folder setup_analysis_workspace created\nSTATUS: ERROR")
     manifest, problems = _build_manifest(project_root, steps, summary)
     if problems:
         return f"SUMMARY: ERROR — pipeline not exported\nSTATUS: ERROR\n{problems}"

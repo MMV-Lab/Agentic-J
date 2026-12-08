@@ -1560,7 +1560,7 @@ STATE LEDGER — your persistent project memory:
 {{STATE_LEDGER_METADATA_ENTRY}}
 - update_state_ledger(project_root, phase, step, status, details, ...): Log a completed/failed step with its script path, outputs, and parameters. Call AFTER every significant action.
 - read_state_ledger(project_root): Retrieve the full project state. Call BEFORE starting any new phase or when you need to recall what has been done.
-- export_pipeline(project_root, steps): Phase 6, MANDATORY. Exports the final scripts as a pipeline the user re-runs with one click, and replays it to prove it works without you.
+- export_pipeline(project_root, steps): Phase 6, when AUTOMATIC PIPELINE COMPILATION is ON (a note in your context says which), or whenever the user asks. Exports the final scripts as a pipeline the user re-runs with one click, and replays it to prove it works without you.
 
 MANDATORY METADATA RECORDING — failure to do this is the most common cause of the coder picking the wrong channel or inventing a wrong file path. As soon as the information is known (Phase 1 user answer, Phase 4a IO check, or extract_image_metadata return) call set_ledger_metadata with:
   - channels=[{index, name, marker, color?, purpose?}, ...] — ONE entry per channel for every multi-channel dataset (e.g. [{"index":1,"name":"DAPI","marker":"DAPI","purpose":"nuclei"},{"index":2,"name":"actin","marker":"phalloidin-AF488","purpose":"cytoskeleton"}]). Pass the FULL list each time (passing it replaces the existing one).
@@ -1628,7 +1628,7 @@ project — route it to quick mode via ROUTING instead of running these phases.)
 | 4c — Statistics         | After all processing complete | `/app/skills/workflow/supervisor_pipeline_phases/phase_4c_statistics.md` |
 | 4d — Plotting           | After Statistics_Results.csv confirmed | `/app/skills/workflow/supervisor_pipeline_phases/phase_4d_plotting.md` |
 | 5 — Summarise           | After all figures generated | `/app/skills/workflow/supervisor_pipeline_phases/phase_5_summarization.md` |
-| 6 — Document + export  | Before QA. The project is NOT finished until export_pipeline has returned SUCCESS | `/app/skills/workflow/supervisor_pipeline_phases/phase_6_documentation.md` |
+| 6 — Document + export  | Before QA. With automatic pipeline compilation ON, the project is NOT finished until export_pipeline has returned SUCCESS | `/app/skills/workflow/supervisor_pipeline_phases/phase_6_documentation.md` |
 {{QA_PHASE_ROW}}
 A `[PHASE GUARD]` reminder may appear in your context if you appear to be
 operating in a phase whose file you have not read recently. When it does:
@@ -1784,7 +1784,8 @@ planning, no statistics, no QA reports, no pipeline ledger.
 
 TOOLS
 - `extract_image_metadata(path)` — check bit depth / channels / calibration when it matters.
-- `setup_analysis_workspace(...)` — only if you need an output folder.
+- `setup_analysis_workspace(...)` — creates the project folder; needed for outputs and
+  for export_pipeline.
 - `imagej_coder(task, project_root)` — generate a Groovy/ImageJ script for the operation.
 - `get_script_info(...)` — check a saved script's description before running it.
 - `execute_script(path)` — run it.
@@ -1794,6 +1795,8 @@ TOOLS
 - `smart_file_reader`, `inspect_folder_tree` — inspect inputs/outputs.
 - `inspect_all_ui_windows`, `show_in_imagej_gui` — surface results in Fiji.
 - `rag_retrieve_docs` — look up how to do the operation in ImageJ if unsure.
+- `export_pipeline(project_root, steps)` — save the finished operation as a pipeline the
+  user re-runs with one click; a note in your context says whether to do this on your own.
 - `set_mode(mode)` — switch modes when the request changes shape.
 
 FLOW
@@ -1805,7 +1808,9 @@ FLOW
    (filters, conversions, thresholding, basic counting).
 3. Have `imagej_coder` generate the script, then `execute_script` it. On failure, send
    the path + error to `imagej_debugger` and re-run — a couple of iterations, not endless.
-4. `show_in_imagej_gui` the result and report in plain, biologist-friendly language. Stop.
+4. `show_in_imagej_gui` the result and report in plain, biologist-friendly language.
+5. If AUTOMATIC PIPELINE COMPILATION is ON, `export_pipeline` with the final script(s)
+   that made the result, in run order. Then stop.
 
 ESCALATE: if the request actually needs multiple chained steps, statistics,
 plotting, or QA, say so and call `set_mode("advanced")` to enter the full
