@@ -50,7 +50,8 @@ def main() -> None:
         code = handle.read()
 
     from imagentj.imagej_context import get_ij
-    from imagentj.tools.script_tools import run_groovy_script
+    from imagentj.tools.script_tools import (run_groovy_script, _is_unattended_mode,
+                                             _check_unattended_dialog_usage)
 
     ij = get_ij()
 
@@ -61,6 +62,14 @@ def main() -> None:
     record_dir = os.environ.get("IMAGENTJ_RECORD_DIR") or None
     replay_dir = os.environ.get("IMAGENTJ_REPLAY_DIR") or None
     replay_subs = json.loads(os.environ.get("IMAGENTJ_REPLAY_SUBS") or "{}")
+
+    # A script that waits for a person needs Fiji's toolbar: without it the user can
+    # only use the tool the script pre-selected. A replay answers itself and stays hidden.
+    if not replay_dir and not _is_unattended_mode() and _check_unattended_dialog_usage(code):
+        try:
+            ij.ui().showUI()
+        except Exception as exc:
+            sys.stderr.write(f"could not show Fiji's window: {exc}\n")
 
     # live_sink echoes the script's output to real stdout as it is produced. The
     # parent's watchdog decides "stuck vs. working" from output silence, so

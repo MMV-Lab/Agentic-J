@@ -271,8 +271,11 @@ def _generic_labelled(dialog, values: dict) -> list:
             out.append([labels.get(_wid(field)) or key, value])
     for box, value in zip(_items(dialog.getCheckboxes()), values["checkbox"]):
         out.append([str(box.getLabel() or "checkbox"), value])
-    for index, value in enumerate(values["radio"]):
-        out.append([f"option {index + 1}", value])
+    for index, (group, value) in enumerate(zip(_items(dialog.getRadioButtonGroups()),
+                                               values["radio"])):
+        chosen = group.getSelectedCheckbox()
+        out.append([(labels.get(_wid(chosen)) if chosen is not None else "")
+                    or f"option {index + 1}", value])
     return out
 
 
@@ -447,6 +450,14 @@ def _snapshot(folder: str, prefix: str, baseline: dict) -> dict:
     return state
 
 
+def _open_roi(path: str):
+    """RoiDecoder names a nameless ROI after its file; the user's selection had no name."""
+    roi = _j("ij.io.RoiDecoder").open(path)
+    if roi is not None and str(roi.getName()) == os.path.splitext(os.path.basename(path))[0]:
+        roi.setName(None)
+    return roi
+
+
 def _apply_snapshot(folder: str, state: dict) -> Optional[str]:
     """Put Fiji back as recorded. Returns a reason when that is not possible."""
     IJ = _j("ij.IJ")
@@ -492,10 +503,10 @@ def _apply_snapshot(folder: str, state: dict) -> Optional[str]:
         if entry.get("overlay"):
             overlay = _j("ij.gui.Overlay")()
             for name in entry["overlay"]:
-                overlay.add(RoiDecoder.open(os.path.join(folder, name)))
+                overlay.add(_open_roi(os.path.join(folder, name)))
         imp.setOverlay(overlay)
         if entry.get("roi"):
-            imp.setRoi(RoiDecoder.open(os.path.join(folder, entry["roi"])))
+            imp.setRoi(_open_roi(os.path.join(folder, entry["roi"])))
         else:
             imp.deleteRoi()
         imp.updateAndDraw()
@@ -584,7 +595,11 @@ class Recording(_Watcher):
     def __init__(self, record_dir: str, code: str):
         super().__init__(interval=0.03)
         self._final = record_dir
-        self._pending = record_dir + ".pending"
+        # Own folder per run: the agent can start the script again while an earlier run
+        # still waits on its pause, and the two must not write into each other's record.
+        self._token = f"{os.getpid()}.{time.time_ns()}"
+        self._pending = f"{record_dir}.pending.{self._token}"
+        self._latest = record_dir + ".latest"    # names the run started last
         self._code = code
         self._open: dict = {}        # wid -> (order, window, kind)
         self._answers: dict = {}     # order -> answer
@@ -599,8 +614,9 @@ class Recording(_Watcher):
         self.note = ""
 
     def start(self):
-        shutil.rmtree(self._pending, ignore_errors=True)
         os.makedirs(self._pending, exist_ok=True)
+        with open(self._latest, "w", encoding="utf-8") as handle:
+            handle.write(self._token)
         if reads_live_state(self._code):
             try:
                 self._capture_state()
@@ -726,8 +742,17 @@ class Recording(_Watcher):
         self.stop()
         self._stop_hook()
         self._stop_recorder()
-        if not succeeded:
+        try:
+            with open(self._latest, encoding="utf-8") as handle:
+                superseded = handle.read() != self._token
+        except OSError:
+            superseded = False
+        if not succeeded or superseded:
+            # A run the agent has since replaced must not overwrite the newer record.
             shutil.rmtree(self._pending, ignore_errors=True)
+            if superseded:
+                self.note = ((self.note + "; " if self.note else "")
+                             + "not kept: the script was started again before this run ended")
             return
         # Written even when empty: "it ran and nothing had to be answered" (a script whose
         # only prompt is an IJ.error on a failure branch) is what lets export accept it.
@@ -854,7 +879,7 @@ class Playback(_Watcher):
                     entry["threshold"][0], entry["threshold"][1],
                     _j("ij.process.ImageProcessor").NO_LUT_UPDATE)
             if entry.get("roi"):
-                imp.setRoi(_j("ij.io.RoiDecoder").open(os.path.join(self._dir, entry["roi"])))
+                imp.setRoi(_open_roi(os.path.join(self._dir, entry["roi"])))
             if entry.get("active"):
                 WindowManager.setCurrentWindow(imp.getWindow())
             print(f"[replay] reopened '{entry['title']}'", flush=True)

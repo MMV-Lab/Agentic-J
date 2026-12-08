@@ -39,12 +39,12 @@ def _interactive_reason(code: str, groovy: bool) -> Optional[str]:
 def _human_input(root: str, full: str, code: str, groovy: bool, replay) -> bool:
     """A person's input belongs to this step, whether the run replays it or (a frozen
     step) only reuses what it left behind."""
-    if replay or _interactive_reason(code, groovy):
-        return True
     record = (dialog_replay.load_record(dialog_replay.record_dir_for(root, full))
               if groovy else None)
-    return bool(record and (record["state"].get("images") or any(
-        answer.get("kind") != "MessageDialog" for answer in record["answers"])))
+    if record:   # what happened decides: a dialog on a branch the run never took is nobody's input
+        return bool(record["state"].get("images") or any(
+            answer.get("kind") != "MessageDialog" for answer in record["answers"]))
+    return bool(replay or _interactive_reason(code, groovy))
 
 
 def _replay_record(root: str, full: str, code: str, label: str) -> tuple[Optional[str], list, str]:
