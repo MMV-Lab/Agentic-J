@@ -59,6 +59,21 @@ def _parse_env_header(code: str) -> str:
     return _DEFAULT_ENV
 
 
+# What run_python_code puts in front of a main-env script. Saved scripts rely on it,
+# so the pipeline export (pipeline_export.py) replays them with the same lines.
+MAIN_ENV_IMPORTS = [
+    "import pandas as pd",
+    "import numpy as np",
+    "import matplotlib.pyplot as plt",
+    "import seaborn as sns",
+    "from scipy import stats",
+]
+MAIN_ENV_STYLE = [
+    'sns.set_theme(style="whitegrid")',
+    "plt.rcParams['figure.dpi'] = 300",
+]
+
+
 def _resolve_interpreter(env: str) -> tuple[str | None, str | None]:
     """Map an env name to its python binary. Returns (interpreter, error)."""
     if env not in _CONDA_ENVS:
@@ -573,13 +588,7 @@ def run_python_code(code: str, output_directory: str, purpose: str = ""):
 
     header_lines: list[str] = []
     if is_main:
-        header_lines += [
-            "import pandas as pd",
-            "import numpy as np",
-            "import matplotlib.pyplot as plt",
-            "import seaborn as sns",
-            "from scipy import stats",
-        ]
+        header_lines += MAIN_ENV_IMPORTS
     header_lines += [
         "import os",
         "import sys",
@@ -588,10 +597,7 @@ def run_python_code(code: str, output_directory: str, purpose: str = ""):
         f"    os.chdir(r'{output_directory}')",
     ]
     if is_main:
-        header_lines += [
-            '    sns.set_theme(style="whitegrid")',
-            "    plt.rcParams['figure.dpi'] = 300",
-        ]
+        header_lines += ["    " + line for line in MAIN_ENV_STYLE]
     header_lines.append("    # --- AGENT CODE START ---")
     header = "\n".join(header_lines)
 

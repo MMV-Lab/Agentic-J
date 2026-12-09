@@ -253,6 +253,46 @@ class NarrationReminderMiddleware(AgentMiddleware):
         request = request.override(messages=list(request.messages) + [SystemMessage(content=self.REMINDER)])
         return handler(request)
 
+class OptionNoteMiddleware(AgentMiddleware):
+    """Tells the agent on every model call how one of the GUI's Agent Options is set.
+    Read live, so a change applies from the next step. Only where `tool` is offered, so
+    a mode without that tool (the tutor) never hears about it."""
+
+    def __init__(self, tool: str, enabled: Callable[[], bool], on: str, off: str):
+        super().__init__()
+        self.tool, self.enabled, self.on, self.off = tool, enabled, on, off
+
+    @property
+    def name(self) -> str:
+        # the agent refuses two middlewares of one name, and there is one per option
+        return f"OptionNote_{self.tool}"
+
+    def wrap_model_call(self, request, handler):
+        if not any(_tool_name(t) == self.tool for t in request.tools or []):
+            return handler(request)
+        note = SystemMessage(content=self.on if self.enabled() else self.off)
+        return handler(request.override(messages=list(request.messages) + [note]))
+
+
+AUTO_PIPELINE_ON = (
+    "AUTOMATIC PIPELINE COMPILATION: ON. When the analysis is finished, call "
+    "export_pipeline yourself, without asking — in the full pipeline at Phase 6, in "
+    "quick mode once the final script has run and its result is shown. Then tell "
+    "the user the Run Pipeline button repeats it.")
+AUTO_PIPELINE_OFF = (
+    "AUTOMATIC PIPELINE COMPILATION: OFF. Do not call export_pipeline unless the "
+    "user asks for a pipeline; skip the PIPELINE part of Phase 6.")
+ENGAGEMENT_ON = (
+    "ENGAGEMENT DURING SCRIPTS: ON. The user is at hand: a Fiji script may ask them "
+    "through a dialog (GenericDialog, WaitForUserDialog) when a choice really needs a "
+    "person, e.g. drawing a region. Their answers are recorded for the pipeline.")
+ENGAGEMENT_OFF = (
+    "ENGAGEMENT DURING SCRIPTS: OFF. The user is not available while scripts run. Ask "
+    "imagej_coder for scripts with fixed values and no dialogs (no GenericDialog, "
+    "WaitForUserDialog or prompts); choose sensible values yourself and say which in "
+    "your summary. A script that opens a dialog is refused or stopped.")
+
+
 class VisionOptionState(AgentState):
     """Per-chat Vision Judge setting persisted by the graph checkpointer."""
     vision_enabled: NotRequired[bool]

@@ -20,6 +20,7 @@ from .middleware import (
     PhaseGuardMiddleware,
     ToolOutputLimitMiddleware,
     VisionOptionMiddleware,
+    OptionNoteMiddleware, AUTO_PIPELINE_ON, AUTO_PIPELINE_OFF, ENGAGEMENT_ON, ENGAGEMENT_OFF,
     NapariComputeGuardMiddleware,
     BioRefusalRetryMiddleware,
     ModeMiddleware, ModeSpec, AgentModeState,
@@ -42,6 +43,7 @@ from .tutor_tools import (
     list_practicals, reveal_solution, update_course_progress, set_course_plan, set_mode,
 )
 from .state_ledger import update_state_ledger, read_state_ledger, set_ledger_metadata, get_ledger_context
+from .pipeline_export import export_pipeline
 from .environment_tools import check_environment
 # Generic MCP host adapter — exposes configured MCP servers (e.g. napari-mcp)
 # as mcp__<server>__<tool> LangChain tools, plus raw diagnostics.
@@ -61,7 +63,7 @@ __all__ = [
     'internet_search', 'inspect_java_class',
     'search_fiji_plugins', 'install_fiji_plugin', 'check_plugin_installed',
     'NapariComputeGuardMiddleware',
-    'SafeToolLoggerMiddleware', 'TodoDisplayMiddleware', 'NarrationReminderMiddleware', 'PhaseGuardMiddleware', 'ToolOutputLimitMiddleware', 'VisionOptionMiddleware', 'InterjectMiddleware',
+    'SafeToolLoggerMiddleware', 'TodoDisplayMiddleware', 'NarrationReminderMiddleware', 'PhaseGuardMiddleware', 'ToolOutputLimitMiddleware', 'VisionOptionMiddleware', 'OptionNoteMiddleware', 'AUTO_PIPELINE_ON', 'AUTO_PIPELINE_OFF', 'ENGAGEMENT_ON', 'ENGAGEMENT_OFF', 'InterjectMiddleware',
     'ModeMiddleware', 'ModeSpec', 'AgentModeState',
     'list_curriculum', 'load_chapter', 'load_track', 'show_figure', 'list_sample_images',
     'list_practicals', 'reveal_solution', 'update_course_progress', 'set_course_plan', 'set_mode',
@@ -74,7 +76,7 @@ __all__ = [
     'setup_analysis_workspace', 'save_markdown',
     'set_vision_llm', 'capture_ij_window', 'capture_image_file_via_fiji',
     'prepare_image_source_for_vlm', 'build_mask_overlay', 'build_compilation', 'analyze_image',
-    'update_state_ledger', 'read_state_ledger', 'set_ledger_metadata', 'get_ledger_context',
+    'update_state_ledger', 'read_state_ledger', 'set_ledger_metadata', 'get_ledger_context', 'export_pipeline',
     'check_environment',
     'get_mcp_tools', 'mcp_list_servers', 'mcp_list_tools', 'mcp_call_tool',
 ]
