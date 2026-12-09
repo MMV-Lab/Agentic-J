@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import sqlite3
 from typing import Literal, Optional
 
@@ -54,11 +55,13 @@ from .tools import (
     check_plugin_installed, mkdir_copy, save_script, edit_script, copy_file, execute_script,
     get_script_info, load_script, get_script_history,
     setup_analysis_workspace, save_markdown,
-    VisionOptionMiddleware,
+    VisionOptionMiddleware, OptionNoteMiddleware,
+    AUTO_PIPELINE_ON, AUTO_PIPELINE_OFF, ENGAGEMENT_ON, ENGAGEMENT_OFF,
     NapariComputeGuardMiddleware,
     NarrationReminderMiddleware, PhaseGuardMiddleware, ToolOutputLimitMiddleware,
     BioRefusalRetryMiddleware, InterjectMiddleware,
     update_state_ledger, read_state_ledger, set_ledger_metadata, get_ledger_context,
+    export_pipeline,
     check_environment,
     set_dialog_vision_llm,
     get_mcp_tools,
@@ -70,6 +73,7 @@ from .tools import (
     list_practicals, reveal_solution, update_course_progress, set_course_plan, set_mode,
     ModeMiddleware, ModeSpec,
 )
+from .tools.script_tools import _is_unattended_mode
 from .tools.learned_memory import (
     register_pending_lesson, core_pitfalls, core_recipes, recall,
     library_add_pitfall, library_add_recipe, library_remove, library_set_core,
@@ -325,7 +329,7 @@ _LLM_MAX_RETRIES = int(os.environ.get("IMAGENTJ_LLM_MAX_RETRIES", "2"))
 # ---------------------------------------------------------------------------
 # Thinking budget, and an available-but-unused determinism knob.
 #
-# NOTE on `temperature=0.` below: it is NOT a determinism guarantee on every
+# NOTE on `temperature=0.` (set by _model_kwargs below): it is NOT a determinism guarantee on every
 # backend. It is absent from gpt-5.6-luna's supported_parameters on OpenRouter,
 # so that model silently discards it. Do not read it as one.
 #
@@ -355,11 +359,25 @@ def _seed_kwargs() -> dict:
     """`seed` only when explicitly opted into; otherwise send nothing."""
     return {"seed": _LLM_SEED} if _LLM_SEED is not None else {}
 
+
+def _model_kwargs(model: str) -> dict:
+    """`model`, plus `temperature=0.` only where the model accepts it.
+
+    OpenAI's reasoning models (o-series, gpt-5 and later, except the -chat
+    variants) reject any temperature with a 400 "Unsupported parameter:
+    'temperature'". langchain-openai drops it for names starting "gpt-5" but not
+    for newer families such as gpt-6, so the decision is made here. OpenRouter
+    silently discards it for these models, so omitting it changes nothing there.
+    """
+    name = model.rsplit("/", 1)[-1].lower()
+    if re.match(r"(o\d|gpt-([5-9]|\d{2,}))", name) and "chat" not in name:
+        return {"model": model}
+    return {"model": model, "temperature": 0.}
+
 llm_supervisor = ChatOpenAI(
-    model=m(config.model_for("supervisor", "openai/gpt-5.4")),
+    **_model_kwargs(m(config.model_for("supervisor", "openai/gpt-5.4"))),
     api_key=api_key,
     base_url=base_url,
-    temperature=0.,
     **_agent_reasoning_kwargs(config.reasoning_effort_for("supervisor", _REASONING_EFFORT)),
     **_seed_kwargs(),
     timeout=_LLM_TIMEOUT_S,
@@ -369,10 +387,9 @@ llm_supervisor = ChatOpenAI(
 )
 
 llm_worker = ChatOpenAI(
-    model=m(config.model_for("worker", "openai/gpt-5.3-codex")),
+    **_model_kwargs(m(config.model_for("worker", "openai/gpt-5.3-codex"))),
     api_key=api_key,
     base_url=base_url,
-    temperature=0.,
     **_agent_reasoning_kwargs(config.reasoning_effort_for("worker", _REASONING_EFFORT)),
     **_seed_kwargs(),
     timeout=_LLM_TIMEOUT_S,
@@ -382,10 +399,9 @@ llm_worker = ChatOpenAI(
 )
 
 llm_analyst = ChatOpenAI(
-    model=m(config.model_for("analyst", "openai/gpt-5.3-codex")),
+    **_model_kwargs(m(config.model_for("analyst", "openai/gpt-5.3-codex"))),
     api_key=api_key,
     base_url=base_url,
-    temperature=0.,
     **_agent_reasoning_kwargs(config.reasoning_effort_for("analyst", _REASONING_EFFORT)),
     **_seed_kwargs(),
     timeout=_LLM_TIMEOUT_S,
@@ -395,10 +411,9 @@ llm_analyst = ChatOpenAI(
 )
 
 llm_nano = ChatOpenAI(
-    model=m(config.model_for("nano", "openai/gpt-5.4-nano")),
+    **_model_kwargs(m(config.model_for("nano", "openai/gpt-5.4-nano"))),
     api_key=api_key,
     base_url=base_url,
-    temperature=0.,
     # Effort deliberately left unset: this backs the watchdog verdict, where extra
     # deliberation directly delays hang detection. Seeded like the rest, though —
     # a watchdog that reaches a different verdict on identical evidence is worse
@@ -416,10 +431,9 @@ llm_nano = ChatOpenAI(
 # Model behind the background Librarian agent (curates the learned-memory wiki off
 # the hot path) and the gated recall() deep-search fallback. Kept small/cheap.
 llm_curator = ChatOpenAI(
-    model=m(config.model_for("curator", "openai/gpt-5.4-mini")),
+    **_model_kwargs(m(config.model_for("curator", "openai/gpt-5.4-mini"))),
     api_key=api_key,
     base_url=base_url,
-    temperature=0.,
     # Kept at "low": the curator is on a 30 s budget and does retrieval, not
     # judgement — extra thinking here buys nothing and risks the timeout.
     **_agent_reasoning_kwargs(config.reasoning_effort_for("curator", "low")),
@@ -436,10 +450,9 @@ llm_curator = ChatOpenAI(
 # reasoning/tool compatibility limit.
 if open_router_key:
     llm_vlm = ChatOpenAI(
-        model=config.model_for("vlm", "google/gemini-3.5-flash"),
+        **_model_kwargs(config.model_for("vlm", "google/gemini-3.5-flash")),
         api_key=open_router_key,
         base_url="https://openrouter.ai/api/v1",
-        temperature=0.,
         timeout=90,
         max_retries=1,
         verbose=True,
@@ -454,9 +467,8 @@ elif openai_key:
     elif "/" in _vlm_openai:
         _vlm_openai = "gpt-5.6-luna"
     llm_vlm = ChatOpenAI(
-        model=_vlm_openai,
+        **_model_kwargs(_vlm_openai),
         api_key=openai_key,
-        temperature=0.,
         **_agent_reasoning_kwargs(config.reasoning_effort_for("vlm", "high")),
         timeout=90,
         max_retries=1,
@@ -1153,6 +1165,16 @@ def set_qa_enabled(enabled: bool) -> None:
     _qa_enabled = enabled
 
 
+# GUI "Automatic pipeline compilation": whether the agent exports the pipeline on its
+# own when an analysis is done (PipelineOptionMiddleware), or only when asked.
+_auto_pipeline: bool = True
+
+
+def set_auto_pipeline(enabled: bool) -> None:
+    global _auto_pipeline
+    _auto_pipeline = enabled
+
+
 @tool
 def qa_reporter(project_root: str, user_request: str = "", deliverable_dir: str = "") -> QAHandoff:
     """
@@ -1484,6 +1506,7 @@ def init_agent():
         update_state_ledger,
         read_state_ledger,
         set_ledger_metadata,
+        export_pipeline,
     ]
 
     # ── Tool sets per mode ───────────────────────────────────────────────────
@@ -1499,11 +1522,11 @@ def init_agent():
                   capture_ui_window, close_imagej_windows]
 
     quick_tools = [
-        imagej_coder, imagej_debugger, plugin_manager, execute_script, save_script, load_script,
-        get_script_history, smart_file_reader, inspect_folder_tree,
+        imagej_coder, imagej_debugger, plugin_manager, execute_script, get_script_info,
+        save_script, load_script, get_script_history, smart_file_reader, inspect_folder_tree,
         extract_image_metadata, setup_analysis_workspace, inspect_all_ui_windows,
         show_in_imagej_gui, close_imagej_windows, rag_retrieve_docs, mkdir_copy,
-        check_environment, set_mode,
+        check_environment, set_mode, export_pipeline,
     ]
     education_tools = tutor_tools + [set_mode] + demo_tools
 
@@ -1582,6 +1605,11 @@ def init_agent():
             enabled_prompt=vision_prompt,
             disabled_prompt=no_vision_prompt,
         ),
+        # Inside ModeMiddleware: they check the mode's narrowed tools for their tool.
+        OptionNoteMiddleware("export_pipeline", lambda: _auto_pipeline,
+                             AUTO_PIPELINE_ON, AUTO_PIPELINE_OFF),
+        OptionNoteMiddleware("execute_script", lambda: not _is_unattended_mode(),
+                             ENGAGEMENT_ON, ENGAGEMENT_OFF),
         # Last line before a provider biological-risk refusal unwinds the whole
         # supervisor loop. create_deep_agent inserts user middleware after its
         # own Skills/Filesystem/SubAgent stack, so this sees their injected
@@ -1630,6 +1658,7 @@ def init_agent():
             update_state_ledger,
             read_state_ledger,
             set_ledger_metadata,
+            export_pipeline,
             *registered_tools,
         ]),
 
