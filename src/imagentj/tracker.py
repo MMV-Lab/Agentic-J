@@ -48,6 +48,14 @@ PRICE_TABLE: dict[str, tuple[float, float, float]] = {
     # ("openai/gpt-5.4"), and a bare key matches both spellings.
     #
     # ── models this deployment configures (imagentj_config.yaml) ──────────────
+    # Verified 2026-12-09 against developers.openai.com/api/docs/pricing
+    # (standard tier, short context <=272K input). Cached input: Sol $0.10 of
+    # $2.00 -> 0.05, Luna $0.01 of $0.10 -> 0.10. Missing from this table they
+    # fell through to "default" ($1/$3, no cache discount): one chat showed
+    # $3.72 while OpenAI billed $1.60.
+    "gpt-6.2-sol":               (2.00,  10.00,  0.05),  # supervisor
+    "gpt-6-luna":                (0.10,   0.50,  0.10),  # worker, analyst, nano, curator, vlm
+    #
     # Rates verified 2026-07-29 against developers.openai.com/api/docs/pricing
     # and openrouter.ai. Cached input is 10% of input on all of them -> 0.10.
     "gpt-5.4-mini":              (0.75,   4.50,  0.10),  # curator / Librarian
@@ -101,11 +109,19 @@ _PRICE_KEYS_BY_SPECIFICITY = sorted(
 )
 
 
+_UNPRICED_WARNED: set[str] = set()
+
+
 def _price_for_model(model_name: str) -> tuple[float, float, float | None]:
     lower = model_name.lower()
     for key in _PRICE_KEYS_BY_SPECIFICITY:
         if key in lower:
             return PRICE_TABLE[key]
+    if lower not in _UNPRICED_WARNED:
+        # Said once per model: the fallback rate has nothing to do with the real price.
+        _UNPRICED_WARNED.add(lower)
+        log.warning(f"[tracker] no price for model '{model_name}' in PRICE_TABLE; "
+                    "its cost is estimated at the default rate and will be wrong")
     return PRICE_TABLE["default"]
 
 
