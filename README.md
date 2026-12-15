@@ -15,7 +15,9 @@ Prerequisites:
 > `OPEN_ROUTER_API_KEY` is set (including when both keys are present). OpenAI-only
 > setups use `gpt-5.6-luna` with high reasoning through the Responses API.
 
-Steps:
+**Faster: use the ready-made image.** Instead of cloning and building, you can run the latest release straight from [Docker Hub](https://hub.docker.com/r/mmvlab/agentic_j/tags), without Git and without this repository. It contains the knowledge base too. The [installation tutorial](user_guide/00_installation.md) goes through it step by step, in a terminal or in Docker Desktop. The steps below build the newest code from this repository instead.
+
+Steps (build from source):
 
 ```bash
 # 1. One-time: enable Git LFS for your user (skip if already done)

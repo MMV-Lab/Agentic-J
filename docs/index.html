@@ -274,72 +274,84 @@
     <div class="section-head reveal">
       <span class="fig-tag">Install</span>
       <h2 class="section-title">Install <span class="outline">in four steps.</span></h2>
-      <p class="section-sub">You'll need Docker, at least 12 GB of RAM, 50 GB of free disk, and an OpenAI <em>or</em> OpenRouter API key.</p>
+      <p class="section-sub">You'll need Docker, at least 12 GB of RAM, 30 GB of free disk, and an OpenAI <em>or</em> OpenRouter API key. Everything else, including Fiji, napari and the knowledge base, comes in one ready-made image from <a href="https://hub.docker.com/r/mmvlab/agentic_j/tags" target="_blank" rel="noopener" style="text-decoration:underline;text-underline-offset:3px">Docker Hub</a>.</p>
     </div>
 
     <div class="qs-grid">
       <div class="qs-step frame reveal">
         <span class="num">i.</span>
-        <h4>Clone the repo</h4>
-        <p>Install <a href="https://git-scm.com/downloads" target="_blank" rel="noopener">Git</a> and <a href="https://git-lfs.com/" target="_blank" rel="noopener">Git LFS</a>, because the knowledge base is stored with LFS.</p>
-        <pre class="code"><button class="copy" data-copy>copy</button>git lfs install
-git clone \
-  https://github.com/MMV-Lab/Agentic-J.git
-cd Agentic-J</pre>
+        <h4>Install Docker</h4>
+        <p>Install <a href="https://www.docker.com/products/docker-desktop/" target="_blank" rel="noopener">Docker Desktop</a> (macOS, Windows) or <a href="https://docs.docker.com/engine/install/" target="_blank" rel="noopener">Docker Engine</a> (Linux). In Docker Desktop, give Docker at least 12 GB under <em>Settings &gt; Resources</em>.</p>
+        <pre class="code"><button class="copy" data-copy>copy</button>docker run --rm hello-world</pre>
       </div>
       <div class="qs-step frame reveal">
         <span class="num">ii.</span>
-        <h4>Add your key</h4>
-        <p>Copy the template, open it in a text editor and fill in one key. In <code>nano</code>, save with <kbd>Ctrl+O</kbd>, <kbd>Enter</kbd> and exit with <kbd>Ctrl+X</kbd>; on Windows, <code>notepad .env</code> works too. If you skip this step, a setup wizard will ask for the key.</p>
-        <pre class="code"><button class="copy" data-copy>copy</button>cp .env.template .env
-nano .env
-<span class="tok-c"># set one of:</span>
-<span class="tok-v">OPENAI_API_KEY</span>=<span class="tok-s">sk-...</span>
-<span class="tok-v">OPEN_ROUTER_API_KEY</span>=<span class="tok-s">sk-...</span></pre>
+        <h4>Download the image</h4>
+        <p>About 6 GB, once. <code>0.4.0-cpu</code> runs on Intel/AMD and Apple Silicon; Docker picks the right one.</p>
+        <pre class="code"><button class="copy" data-copy>copy</button>docker pull mmvlab/agentic_j:0.4.0-cpu</pre>
       </div>
       <div class="qs-step frame reveal">
         <span class="num">iii.</span>
-        <h4>Add your images</h4>
-        <p>Put your files in <code>./data/</code>. The agent sees them at <code>/app/data</code>.</p>
-        <pre class="code"><button class="copy" data-copy>copy</button>Agentic-J/
-├── data/
-│   └── my_image.tif
-├── .env
-└── docker-compose.yml</pre>
+        <h4>Start it</h4>
+        <p>Make a <code>data</code> folder for your images, then start Agentic-J with your key. The agent sees the folder at <code>/app/data</code>. On Windows PowerShell, put the command on one line.</p>
+        <pre class="code"><button class="copy" data-copy>copy</button>mkdir data
+docker run -d --name agentic-j \
+  -p 6080:6080 \
+  -v "$PWD/data":/app/data \
+  -e <span class="tok-v">OPENAI_API_KEY</span>=<span class="tok-s">sk-...</span> \
+  -e <span class="tok-v">VNC_PASSWORD</span>=<span class="tok-s">choose-one</span> \
+  mmvlab/agentic_j:0.4.0-cpu</pre>
       </div>
       <div class="qs-step frame reveal">
         <span class="num">iv.</span>
-        <h4>Launch</h4>
-        <p>When it's ready, open <code>localhost:6080/vnc.html</code> in your browser.</p>
-        <pre class="code"><button class="copy" data-copy>copy</button>docker compose up</pre>
+        <h4>Open it</h4>
+        <p>After a minute, open <code>localhost:6080/vnc.html</code>, click <em>Connect</em> and enter your <code>VNC_PASSWORD</code>. Stop and start it again later with:</p>
+        <pre class="code"><button class="copy" data-copy>copy</button>docker stop agentic-j
+docker start agentic-j</pre>
       </div>
+    </div>
+
+    <div class="gpu-note frame reveal">
+      <h4>Prefer clicking?</h4>
+      <p>Docker Desktop can do steps ii to iv without a terminal: search <code>mmvlab/agentic_j</code>, pull <code>0.4.0-cpu</code>, and fill in the same port, folder and key under <em>Run &gt; Optional settings</em>.
+        <a href="https://github.com/MMV-Lab/Agentic-J/blob/main/user_guide/00_installation.md#install-with-docker-desktop-only-no-terminal" target="_blank" rel="noopener" style="text-decoration:underline;text-underline-offset:3px">Step-by-step tutorial →</a></p>
     </div>
 
     <div class="key-note reveal">
       <h4>Changing the key later</h4>
-      <p>Edit <code>.env</code> again (<code>nano .env</code>), then restart so the container reads it:</p>
-      <pre class="code"><button class="copy" data-copy>copy</button>docker compose down
-docker compose up</pre>
-      <p>If you entered a key in the setup wizard, it is saved inside the container and takes precedence over <code>.env</code>.
-        Remove it once before restarting:</p>
-      <pre class="code"><button class="copy" data-copy>copy</button>docker compose exec imagentj rm /home/imagentj/api_keys.env</pre>
+      <p>The key is fixed when the container is created. Remove the container and run step iii again with the new key; your <code>data</code> folder is kept:</p>
+      <pre class="code"><button class="copy" data-copy>copy</button>docker rm -f agentic-j</pre>
+      <p>If you entered a key in the setup wizard, it is saved inside the container and takes precedence. Removing the container removes it too.</p>
     </div>
 
     <div class="gpu-note frame reveal">
       <h4>Have an NVIDIA GPU?</h4>
-      <p>The GPU build accelerates Cellpose, StarDist, micro-sam and fine-tuning. It needs driver 560+, nvidia-container-toolkit and CDI enabled in Docker.
+      <p>The GPU images accelerate Cellpose, StarDist, micro-sam and fine-tuning. They need the NVIDIA driver and the nvidia-container-toolkit. In step iii, add <code>--gpus all</code> and use <code>0.4.0-cu128</code> (driver 570+) or <code>0.4.0-cu126</code> (driver 560+).
         <a href="https://github.com/MMV-Lab/Agentic-J#gpu-support-optional" target="_blank" rel="noopener" style="text-decoration:underline;text-underline-offset:3px">GPU guide →</a></p>
-      <pre class="code"><button class="copy" data-copy>copy</button>docker compose -f docker-compose.yml \
-  -f docker-compose.gpu.yml up -d</pre>
+      <pre class="code"><button class="copy" data-copy>copy</button>docker run -d --name agentic-j --gpus all \
+  -p 6080:6080 -v "$PWD/data":/app/data \
+  -e <span class="tok-v">OPENAI_API_KEY</span>=<span class="tok-s">sk-...</span> \
+  -e <span class="tok-v">VNC_PASSWORD</span>=<span class="tok-s">choose-one</span> \
+  mmvlab/agentic_j:0.4.0-cu128</pre>
+    </div>
+
+    <div class="gpu-note frame reveal">
+      <h4>Want the newest code?</h4>
+      <p>The image is the latest release. To run the newest code from GitHub instead, build it yourself; this needs <a href="https://git-lfs.com/" target="_blank" rel="noopener" style="text-decoration:underline;text-underline-offset:3px">Git LFS</a> and takes an hour or more the first time. This route does not use the Docker Hub image; put your key in <code>.env</code>.
+        <a href="https://github.com/MMV-Lab/Agentic-J/blob/main/user_guide/00_installation.md#install-from-github-newest-version" target="_blank" rel="noopener" style="text-decoration:underline;text-underline-offset:3px">Step-by-step tutorial →</a></p>
+      <pre class="code"><button class="copy" data-copy>copy</button>git lfs install
+git clone https://github.com/MMV-Lab/Agentic-J.git
+cd Agentic-J
+cp .env.template .env
+docker compose up --build</pre>
     </div>
 
     <figure class="media install-video reveal">
       <div class="frame window">
-        <div class="win-bar"><div class="dots"><i></i><i></i><i></i></div><div class="url">Installing Agentic-J</div></div>
-        <!-- To embed the video, put its YouTube ID in data-youtube, e.g. data-youtube="abc123XYZ". -->
-        <div class="video empty" data-youtube="5NiPm7hRKfk" data-title="Installing Agentic-J">
+        <div class="win-bar"><div class="dots"><i></i><i></i><i></i></div><div class="url">Installing Agentic-J on macOS and Linux</div></div>
+        <div class="video empty" data-youtube="Mu01GtcNffs" data-title="Installing Agentic-J on macOS and Linux">
           <span class="play" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span>
-          <span class="soon">Installation video · coming soon</span>
+          <span class="soon">Installation video · macOS and Linux</span>
         </div>
       </div>
     </figure>
@@ -536,10 +548,13 @@ docker compose up</pre>
     <div class="section-head reveal">
       <span class="fig-tag">Documentation</span>
       <h2 class="section-title">Read <span class="outline">the docs.</span></h2>
-      <p class="section-sub">Seven short guides, each a single page.</p>
+      <p class="section-sub">Eight short guides, each a single page.</p>
     </div>
 
     <div class="doc-grid reveal">
+      <a class="doc-card" href="https://github.com/MMV-Lab/Agentic-J/blob/main/user_guide/00_installation.md" target="_blank" rel="noopener">
+        <span class="num">00</span><h4>Installation tutorial</h4><p>Step by step on macOS and Linux with the Docker Hub image, GPU images, and a video.</p><span class="arrow">Read →</span>
+      </a>
       <a class="doc-card" href="https://github.com/MMV-Lab/Agentic-J/blob/main/user_guide/01_getting_started.md" target="_blank" rel="noopener">
         <span class="num">01</span><h4>Getting started</h4><p>What you need, the <code>.env</code> file, starting and stopping, using a graphics card.</p><span class="arrow">Read →</span>
       </a>
@@ -560,9 +575,6 @@ docker compose up</pre>
       </a>
       <a class="doc-card" href="https://github.com/MMV-Lab/Agentic-J/blob/main/user_guide/07_learning_mode.md" target="_blank" rel="noopener">
         <span class="num">07</span><h4>Learning mode</h4><p>Learning bioimage analysis with the built-in course.</p><span class="arrow">Read →</span>
-      </a>
-      <a class="doc-card" href="https://github.com/MMV-Lab/Agentic-J#gpu-support-optional" target="_blank" rel="noopener">
-        <span class="num">GPU</span><h4>GPU setup</h4><p>CUDA builds, driver requirements, CDI, and verifying the GPU is used.</p><span class="arrow">Read →</span>
       </a>
     </div>
 
