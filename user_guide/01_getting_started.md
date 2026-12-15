@@ -1,5 +1,7 @@
 # Getting Started
 
+> New to Docker? The [installation tutorial](00_installation.md) walks through every step: with the ready-made image from Docker Hub (terminal or Docker Desktop), or by building the newest code from GitHub.
+
 ## What you need
 
 - [Docker Desktop](https://www.docker.com/products/docker-desktop/) (on Linux, Docker Engine with Compose also works). Docker runs Agentic-J in its own isolated box (a "container"), so you don't have to install Fiji, napari or Python yourself.
@@ -97,11 +99,11 @@ docker compose -f docker-compose.yml -f docker-compose.gpu.yml up
 
 ## 6. Updating
 
-When a new version is available:
+When a new version is available, get the newest code in the `Agentic-J` folder and rebuild:
 
 ```bash
-docker compose pull   # or, if you build it yourself: docker compose build
-docker compose up
+git pull
+docker compose up --build
 ```
 
-Your data, plugins, chat history and saved scripts are kept.
+Your data, plugins, chat history and saved scripts are kept. If you installed the ready-made image from Docker Hub instead, see [Updating to a new version](00_installation.md#updating-to-a-new-version-ready-made-image).
