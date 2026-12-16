@@ -2,20 +2,44 @@
 
 An AI-powered agent for microscopy image analysis. Agentic-J runs ImageJ inside a container together with an LLM-driven chat panel that can plan analyses, write and execute Groovy macros, install plugins, and report results.
 
-## Quick start (Docker)
+**[Website](https://mmv-lab.github.io/Agentic-J/)** · **[User guide](user_guide/)** · **[Installation video](https://www.youtube.com/watch?v=Mu01GtcNffs)** · **[Paper](https://arxiv.org/abs/2606.02080)**
+
+## Installation
+
+There are two ways to install Agentic-J. The [installation tutorial](user_guide/00_installation.md) goes through both step by step.
+
+| | **A. Ready-made image** (recommended) | **B. Build from source** |
+|---|---|---|
+| What you get | The latest release, from [Docker Hub](https://hub.docker.com/r/mmvlab/agentic_j/tags) | The newest code, including changes since the last release |
+| What you need | Docker | Docker, Git and Git LFS |
+| First start | Download of about 6 GB | You build the image yourself: an hour or more |
+
+Both need ~12 GB RAM, ~30 GB free disk and an OpenAI **or** OpenRouter API key.
+
+### Quick start: ready-made image
+
+Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) (or Docker Engine on Linux), create a new, empty `data` folder for your images, then run in the folder that contains it:
+
+```bash
+mkdir data
+chmod a+rwx data    # Linux only, unless `id -u` prints 1000: the container runs as user id 1000
+docker pull mmvlab/agentic_j:0.4.0-cpu
+docker run -d --name agentic-j \
+  -p 6080:6080 \
+  -v "$PWD/data":/app/data \
+  -e OPENAI_API_KEY=sk-... \
+  -e VNC_PASSWORD=choose-a-password \
+  mmvlab/agentic_j:0.4.0-cpu
+```
+
+With an OpenRouter key, pass `-e OPEN_ROUTER_API_KEY=sk-or-...` instead. Then open <http://localhost:6080/vnc.html> and connect with your `VNC_PASSWORD`. The tutorial also covers [Docker Desktop without a terminal](user_guide/00_installation.md#install-with-docker-desktop-only-no-terminal), [NVIDIA GPU images](user_guide/00_installation.md#nvidia-graphics-card-optional-ready-made-image) and [updating](user_guide/00_installation.md#updating-to-a-new-version-ready-made-image).
+
+### Build from source
 
 Prerequisites:
 
 - [Docker Desktop](https://www.docker.com/products/docker-desktop/) (or Docker Engine + Compose on Linux)
 - [Git](https://git-scm.com/downloads) **and** [Git LFS](https://git-lfs.com/) — the RAG vector database (`qdrant_data/**/storage.sqlite`) is stored via Git LFS, so a plain clone without LFS will give you stub files that won't work.
-- ~12 GB RAM and ~30 GB free disk
-- An OpenAI **or** OpenRouter API key
-
-> The optional VLM Judge uses `google/gemini-3.5-flash` when
-> `OPEN_ROUTER_API_KEY` is set (including when both keys are present). OpenAI-only
-> setups use `gpt-5.6-luna` with high reasoning through the Responses API.
-
-Steps:
 
 ```bash
 # 1. One-time: enable Git LFS for your user (skip if already done)
@@ -32,7 +56,11 @@ cd Agentic-J
 cp .env.template .env
 # edit .env and fill in OPENAI_API_KEY or OPEN_ROUTER_API_KEY
 
-# 4. Start the container
+# 4. Linux only, unless `id -u` prints 1000: the container runs as user id 1000
+#    and updates files already in data/ (e.g. data/learned/)
+chmod -R a+rwX data
+
+# 5. Start the container
 docker compose up
 ```
 
@@ -44,9 +72,13 @@ Place images you want to analyse in [`./data/`](data/) — the agent sees them a
 
 > **Verifying LFS worked:** after cloning, check that `qdrant_data/collection/BioimageAnalysisDocs/storage.sqlite` is several MB, not a ~130-byte text file starting with `version https://git-lfs.github.com/...`. If it's a stub, run `git lfs install && git lfs pull`.
 
+The model used for each agent role, including the optional Vision Judge, is set in [`imagentj_config.yaml`](imagentj_config.yaml). The shipped defaults are `gpt-6.2-sol` for the planner and `gpt-6-luna` for the others.
+
 ## GPU support (optional)
 
-By default the container runs on **CPU** (`docker compose up`). On an NVIDIA GPU host you can run the GPU build, which accelerates the deep-learning segmentation steps — **Cellpose** (v3 + Cellpose-SAM, PyTorch) and **StarDist** (TensorFlow).
+By default the container runs on **CPU**. On an NVIDIA GPU host, the GPU build accelerates the deep-learning segmentation steps — **Cellpose** (v3 + Cellpose-SAM, PyTorch) and **StarDist** (TensorFlow).
+
+With the ready-made image, pick a GPU tag (`0.4.0-cu126` or `0.4.0-cu128`) and add `--gpus all`; see [NVIDIA graphics card](user_guide/00_installation.md#nvidia-graphics-card-optional-ready-made-image). The rest of this section is for building from source.
 
 Requirements:
 
@@ -105,21 +137,26 @@ The full user guide lives in [`user_guide/`](user_guide/):
 
 | Guide | Contents |
 |-------|----------|
-| [01 Getting started](user_guide/01_getting_started.md) | What you need, the `.env` file, starting Agentic-J, using a GPU |
-| [02 The interface](user_guide/02_interface_and_agents.md) | Chat window, modes, helpers, plugins, settings |
+| [00 Installation tutorial](user_guide/00_installation.md) | Step-by-step install: the ready-made Docker Hub image (terminal or Docker Desktop) or the newest code from GitHub |
+| [01 Getting started](user_guide/01_getting_started.md) | What you need, the `.env` file, starting and stopping Agentic-J, using a graphics card |
+| [02 The interface](user_guide/02_interface_and_agents.md) | The chat window, the buttons, the three modes, the helpers working behind the scenes, plugins, settings |
 | [03 Writing good requests](user_guide/03_prompting.md) | What to tell the assistant, examples, tips |
-| [04 Your files, chats and reports](user_guide/04_data_history_and_reports.md) | Where results are saved, chat history, cost and issue reports |
-| [05 Security and privacy](user_guide/05_security.md) | What is sent to the AI provider, the Vision Judge, network access |
-| [06 napari, segmentation and fine-tuning](user_guide/06_napari_and_fine_tuning.md) | napari, micro-sam, fine-tuning on your corrections, sorting objects |
+| [04 Your files, chats and reports](user_guide/04_data_history_and_reports.md) | Where results are saved, chat history, cost reports, reporting a problem |
+| [05 Security and privacy](user_guide/05_security.md) | What is sent to the AI provider, what stays on your computer, the Vision Judge |
+| [06 napari, segmentation and fine-tuning](user_guide/06_napari_and_fine_tuning.md) | napari in the chat, micro-sam, teaching a model on your own corrections, sorting objects into classes |
 | [07 Learning mode](user_guide/07_learning_mode.md) | Learning bioimage analysis with the built-in course |
+
+The project website, <https://mmv-lab.github.io/Agentic-J/>, is built from [`docs/`](docs/).
 
 ## Project layout
 
 - [`src/imagentj/`](src/imagentj/) — main Python package (agents, tools, RAG)
 - [`skills/`](skills/) — per-plugin documentation packs the agent retrieves at runtime
+- [`imagentj_config.yaml`](imagentj_config.yaml) — models, reasoning effort and feature switches per agent role
+- [`user_guide/`](user_guide/) — the user guide
+- [`docs/`](docs/) — the project website (GitHub Pages)
 - [`bundled_jars/`](bundled_jars/), [`bundled_cache/`](bundled_cache/) — JARs and a pre-warmed jgo/Maven cache used to build the image offline
 - [`data/`](data/) — image data and per-run outputs (mounted into the container)
-- [`models/`](models/) — Cellpose models (bind-mounted at runtime)
 
 ## Development (without Docker)
 

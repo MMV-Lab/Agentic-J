@@ -4,6 +4,7 @@ Agentic-J is an assistant for image analysis. You describe what you want in the 
 
 | Guide | What you will find there |
 |-------|----------|
+| [00 Installation tutorial](00_installation.md) | Step-by-step install: the ready-made Docker Hub image (terminal or Docker Desktop) or the newest code from GitHub |
 | [01 Getting started](01_getting_started.md) | What you need, the `.env` file, starting and stopping Agentic-J, using a graphics card |
 | [02 The interface](02_interface_and_agents.md) | The chat window, the buttons, the three modes, the helpers working behind the scenes, plugins, settings |
 | [03 Writing good requests](03_prompting.md) | What to tell the assistant, examples, tips |
