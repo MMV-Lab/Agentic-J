@@ -60,7 +60,15 @@ Go to the place where Agentic-J should keep its files, for example your Document
 mkdir data
 ```
 
-Put your images into `data`. Agentic-J writes its results and chats there too. Inside Agentic-J, the folder is called `/app/data`. Create the folder yourself before step 4: on Linux, a folder that Docker creates belongs to the administrator, and Agentic-J cannot write into it.
+**On Linux,** also let Agentic-J write into it:
+
+```bash
+chmod a+rwx data
+```
+
+Agentic-J runs as user id 1000 inside the container and can only write to a folder of yours if that is your own user id. `id -u` shows yours; if it prints `1000`, you can skip this. macOS and Windows do not need it.
+
+Put your images into `data`. Agentic-J writes its results and chats there too. Inside Agentic-J, the folder is called `/app/data`. Create the folder yourself before step 4: on Linux, a folder that Docker creates belongs to the administrator, and Agentic-J cannot write into it. Use a new, empty folder: a `data` folder from another Agentic-J installation holds files Agentic-J may not be allowed to change.
 
 ### 4. Start Agentic-J
 
@@ -230,7 +238,13 @@ This route builds the image on your computer from the newest code. It does not u
 
    In `nano`, save with `Ctrl+O`, `Enter` and exit with `Ctrl+X`. Do not add an `IMAGENTJ_IMAGE` line: that would switch to the Docker Hub image, whose code can be older than the code you just downloaded.
 
-5. **Build and start:**
+5. **On Linux, let Agentic-J write into `data/`** (skip this if `id -u` prints `1000`; see [step 3](#3-make-a-folder-for-your-images) for why). The folder already holds files Agentic-J updates, so this goes through all of it:
+
+   ```bash
+   chmod -R a+rwX data
+   ```
+
+6. **Build and start:**
 
    ```bash
    docker compose up --build
@@ -261,7 +275,8 @@ docker compose up --build
 | `port is already allocated` | Another program uses port 6080. Stop it, or use `-p 6081:6080` and open `localhost:6081/vnc.html`. |
 | `The container name "/agentic-j" is already in use` | It already exists. Start it with `docker start agentic-j`, or remove it with `docker rm -f agentic-j` and run step 4 again. |
 | The container stops with exit code 137 | Docker ran out of memory. Give Docker more memory in **Settings > Resources**. |
-| The container stops right away, and `docker logs agentic-j` says the folder belongs to root (Linux) | Docker created the `data` folder because it did not exist yet. Run `docker rm -f agentic-j`, then `sudo chown $USER data`, and start again with step 4. |
+| The container stops right away, and `docker logs agentic-j` says the folder belongs to root (Linux) | Docker created the `data` folder because it did not exist yet. Run `docker rm -f agentic-j`, then `sudo chown $USER data` and `chmod a+rwx data`, and start again with step 4. |
+| The page says "Failed to connect to server", and `docker logs agentic-j` ends with `PermissionError: [Errno 13] Permission denied: '/app/data/...'` (Linux) | Agentic-J (user id 1000) cannot write to your `data` folder. Run `chmod a+rwx data`, then `docker start agentic-j`. If the error names a file inside the folder, the folder was used before, for example by another Agentic-J installation: use a new, empty folder instead (step 3). |
 | The page at `localhost:6080` does not load | Wait another minute; the first start takes longer. `docker logs agentic-j` shows what it is doing. |
 
 For anything else, use the **Report Issue** button in the chat window or email **agentj.help@gmail.com**.
